@@ -364,7 +364,6 @@ function renderItemCard(item, orderNum) {
   const card = document.createElement("div");
   card.className = "item-card";
   card.id = "card-" + item.id;
-  card.draggable = true;
   card.dataset.id = item.id;
   const metaParts = [fmtTime(item.start_time), fmtDuration(item.duration_minutes), cat.label].filter(Boolean);
   const skipped = item.status === "skipped";
@@ -386,25 +385,84 @@ function renderItemCard(item, orderNum) {
     e.stopPropagation();
     openItemActionSheet(item);
   });
-  card.addEventListener("dragstart", () => card.classList.add("dragging"));
-  card.addEventListener("dragend", async () => {
+  bindCardDrag(card);
+  return card;
+}
+
+// 카드 순서 드래그. 예전엔 HTML5 draggable/dragover를 썼는데, 이건 모바일 사파리 등 터치 기기에서
+// dragstart 자체가 안 일어나서(터치로는 네이티브 HTML5 DnD가 시작되지 않음) 아예 동작하지 않았다.
+// 그래서 마우스/터치를 함께 다루는 Pointer Events로 직접 구현한다: 손잡이(⠿)를 잡으면 카드를 화면
+// 좌표(position:fixed)로 띄워서 손가락/커서를 그대로 따라가게 하고, 원래 자리엔 자리표시자를 남겨
+// 지나칠 때마다 순서를 바꾼다. 손을 떼면 최종 순서를 서버에 저장한다.
+function bindCardDrag(card) {
+  const handle = card.querySelector(".handle");
+  const list = el("itemList");
+  let placeholder = null;
+  let grabOffsetY = 0;
+
+  function onPointerMove(e) {
+    if (!placeholder) return;
+    card.style.top = `${e.clientY - grabOffsetY}px`;
+
+    const siblings = Array.from(list.querySelectorAll(".item-card")).filter((c) => c !== card);
+    let inserted = false;
+    for (const sib of siblings) {
+      const rect = sib.getBoundingClientRect();
+      if (e.clientY < rect.top + rect.height / 2) {
+        if (placeholder.nextSibling !== sib) list.insertBefore(placeholder, sib);
+        inserted = true;
+        break;
+      }
+    }
+    if (!inserted && list.lastElementChild !== placeholder) list.appendChild(placeholder);
+  }
+
+  async function onPointerUp(e) {
+    if (!placeholder) return;
+    handle.releasePointerCapture(e.pointerId);
+    handle.removeEventListener("pointermove", onPointerMove);
+    handle.removeEventListener("pointerup", onPointerUp);
+    handle.removeEventListener("pointercancel", onPointerUp);
+
+    placeholder.replaceWith(card);
+    placeholder = null;
     card.classList.remove("dragging");
-    const ids = Array.from(el("itemList").querySelectorAll(".item-card")).map((c) => c.dataset.id);
+    card.style.position = "";
+    card.style.left = "";
+    card.style.top = "";
+    card.style.width = "";
+    card.style.zIndex = "";
+
+    const ids = Array.from(list.querySelectorAll(".item-card")).map((c) => c.dataset.id);
     try {
       await apiFetch(`/api/trips/${TRIP_CODE}/items/reorder`, { method: "PUT", body: JSON.stringify({ order: ids }) });
       await refreshState();
       renderEditScreen();
     } catch (err) { console.error(err); }
-  });
-  card.addEventListener("dragover", (e) => {
+  }
+
+  handle.addEventListener("pointerdown", (e) => {
     e.preventDefault();
-    const dragging = el("itemList").querySelector(".dragging");
-    if (!dragging || dragging === card) return;
     const rect = card.getBoundingClientRect();
-    const before = e.clientY < rect.top + rect.height / 2;
-    card.parentNode.insertBefore(dragging, before ? card : card.nextSibling);
+    grabOffsetY = e.clientY - rect.top;
+
+    placeholder = document.createElement("div");
+    placeholder.className = "item-card-placeholder";
+    placeholder.style.height = `${rect.height}px`;
+    card.parentNode.insertBefore(placeholder, card);
+
+    card.classList.add("dragging");
+    card.style.position = "fixed";
+    card.style.left = `${rect.left}px`;
+    card.style.top = `${rect.top}px`;
+    card.style.width = `${rect.width}px`;
+    card.style.zIndex = "50";
+
+    handle.setPointerCapture(e.pointerId);
+    handle.addEventListener("pointermove", onPointerMove);
+    handle.addEventListener("pointerup", onPointerUp);
+    handle.addEventListener("pointercancel", onPointerUp);
   });
-  return card;
 }
 
 // ---------------- 지도 전체화면 ----------------
