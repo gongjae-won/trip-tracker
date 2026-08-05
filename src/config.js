@@ -1,7 +1,7 @@
-// 프론트(버셀)와 백엔드(버셀 서버리스)가 다른 도메인이라 이 값으로 백엔드를 가리킨다.
+// 프론트(버셀)와 백엔드(Railway, 별도 관리)가 다른 도메인이라 이 값으로 백엔드를 가리킨다.
 // localhost에서 node server.js로 로컬 실행할 땐 자동으로 로컬 서버를 쓴다.
 const isLocal = location.hostname === "localhost" || location.hostname === "127.0.0.1";
-window.API_BASE_URL = isLocal ? "http://localhost:3000" : "https://trip-tracker-server-six.vercel.app";
+window.API_BASE_URL = isLocal ? "http://localhost:3000" : "https://trip-tracker-server-production-0bbe.up.railway.app";
 
 // Google Cloud 콘솔에서 발급 (Maps JavaScript API + Places API 활성화, HTTP 리퍼러 제한 필수).
 // near good food와 같은 프로젝트의 키를 재사용해도 되지만, 이 키는 브라우저에 그대로 노출되므로
