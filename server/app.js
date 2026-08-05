@@ -1,0 +1,677 @@
+require("dotenv").config();
+
+const path = require("path");
+const express = require("express");
+const { createClient } = require("@supabase/supabase-js");
+
+const SUPABASE_URL = process.env.SUPABASE_URL;
+const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
+const ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY;
+const CLAUDE_MODEL = process.env.CLAUDE_MODEL || "claude-haiku-4-5-20251001";
+
+if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
+  console.warn(
+    "[경고] SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY가 설정되어 있지 않습니다. " +
+      "로컬이면 server/.env.example을 server/.env로 복사해 채우고, 버셀이면 프로젝트 Environment Variables에 넣어주세요."
+  );
+}
+if (!ANTHROPIC_API_KEY) {
+  console.warn("[경고] ANTHROPIC_API_KEY가 설정되어 있지 않습니다 — 숙소 AI 추천 기능이 동작하지 않습니다.");
+}
+
+// 빈 문자열이면 createClient가 즉시 예외를 던져 서버 자체가 못 뜨므로, 키가 없을 때도
+// (경고만 하고) 서버는 켜지도록 더미 값을 넣어둔다 — 실제 DB 호출 시점에야 에러가 난다.
+const supabase = createClient(
+  SUPABASE_URL || "https://placeholder.supabase.co",
+  SUPABASE_SERVICE_ROLE_KEY || "placeholder",
+  { auth: { persistSession: false } }
+);
+
+// design_handoff_tripflow/README.md의 Day 색 팔레트(파스텔). 멤버 아바타 색으로도 순환 사용한다.
+const PALETTE = ["#6C9BE8", "#F0857A", "#54B98A", "#A98BDB", "#DFA83F", "#4FA8C0", "#D97BA8"];
+const JOIN_CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // 0/O, 1/I 제외
+
+function makeJoinCode(len = 6) {
+  let out = "";
+  for (let i = 0; i < len; i++) {
+    out += JOIN_CODE_CHARS[Math.floor(Math.random() * JOIN_CODE_CHARS.length)];
+  }
+  return out;
+}
+
+async function findTripByCode(code) {
+  const { data, error } = await supabase
+    .from("trips")
+    .select("*")
+    .eq("join_code", code.toUpperCase())
+    .maybeSingle();
+  if (error) throw error;
+  return data;
+}
+
+async function loadTripState(trip) {
+  const [{ data: participants, error: pErr }, { data: items, error: iErr }] = await Promise.all([
+    supabase.from("participants").select("*").eq("trip_id", trip.id).order("created_at"),
+    supabase
+      .from("itinerary_items")
+      .select("*")
+      .eq("trip_id", trip.id)
+      .order("day_index")
+      .order("sort_order")
+  ]);
+  if (pErr) throw pErr;
+  if (iErr) throw iErr;
+
+  const itemIds = items.map((it) => it.id);
+  let checkins = [];
+  if (itemIds.length > 0) {
+    const { data, error } = await supabase
+      .from("checkins")
+      .select("item_id, checked_in_at, participants(id, name, color)")
+      .in("item_id", itemIds);
+    if (error) throw error;
+    checkins = data;
+  }
+
+  const checkinsByItem = new Map();
+  for (const c of checkins) {
+    const list = checkinsByItem.get(c.item_id) || [];
+    list.push({
+      participantId: c.participants.id,
+      name: c.participants.name,
+      color: c.participants.color,
+      checkedInAt: c.checked_in_at
+    });
+    checkinsByItem.set(c.item_id, list);
+  }
+
+  return {
+    trip,
+    participants,
+    items: items.map((it) => ({ ...it, checkins: checkinsByItem.get(it.id) || [] }))
+  };
+}
+
+async function getParticipant(tripId, clientId) {
+  const { data, error } = await supabase
+    .from("participants")
+    .select("*")
+    .eq("trip_id", tripId)
+    .eq("client_id", clientId)
+    .maybeSingle();
+  if (error) throw error;
+  return data;
+}
+
+async function callClaude({ system, messages, tool, maxTokens = 1024 }) {
+  const res = await fetch("https://api.anthropic.com/v1/messages", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-api-key": ANTHROPIC_API_KEY,
+      "anthropic-version": "2023-06-01"
+    },
+    body: JSON.stringify({
+      model: CLAUDE_MODEL,
+      max_tokens: maxTokens,
+      system,
+      messages,
+      tools: [tool],
+      tool_choice: { type: "tool", name: tool.name }
+    })
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(`Claude API 호출 실패 (${res.status}): ${text}`);
+  }
+  const data = await res.json();
+  if (data.stop_reason === "max_tokens") {
+    throw new Error(`Claude 응답이 max_tokens(${maxTokens})에서 잘렸습니다.`);
+  }
+  const toolUse = data.content.find((block) => block.type === "tool_use");
+  if (!toolUse) throw new Error("Claude 응답에 tool_use 블록이 없습니다.");
+  return toolUse.input;
+}
+
+function nightsBetween(start, end) {
+  return Math.round((new Date(end) - new Date(start)) / 86400000);
+}
+
+const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || "*";
+
+const app = express();
+app.use((req, res, next) => {
+  res.setHeader("Access-Control-Allow-Origin", ALLOWED_ORIGIN);
+  res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+  if (req.method === "OPTIONS") return res.sendStatus(204);
+  next();
+});
+app.use(express.json());
+app.use(express.static(path.join(__dirname, "../src")));
+
+// 숙소 AI 추천 (일자별). 트립 생성 전/후 어디서나 city/dates/style만 있으면 호출 가능한 stateless 엔드포인트.
+app.post("/api/accommodation/suggest", async (req, res) => {
+  try {
+    const { city, country, start_date, end_date, style } = req.body;
+    if (!city || !start_date || !end_date) {
+      return res.status(400).json({ error: "city, start_date, end_date는 필수입니다." });
+    }
+    const nights = nightsBetween(start_date, end_date);
+    if (nights < 1) return res.status(400).json({ error: "오는 날은 가는 날보다 늦어야 합니다." });
+
+    const input = await callClaude({
+      system:
+        "너는 여행 숙소 추천 도우미야. 주어진 여행지/일정/여행 스타일(휴양·미식·관광·쇼핑, 0~100)을 참고해서 " +
+        "박(밤)마다 묵기 좋은 지역이나 숙소 유형을 한국어로 추천해. 실존하는 특정 호텔명을 단정적으로 말하기보다 " +
+        "'중문 리조트 밀집 지역', '구시가지 게스트하우스' 처럼 지역+숙소 성격 위주로, 각 박 15자 내외 한 줄로.",
+      messages: [
+        {
+          role: "user",
+          content: JSON.stringify({ city, country, nights, style: style || {} })
+        }
+      ],
+      maxTokens: Math.min(2048, 120 * nights + 300),
+      tool: {
+        name: "set_nightly_suggestions",
+        description: "각 박에 대한 숙소 추천을 반환한다.",
+        input_schema: {
+          type: "object",
+          properties: {
+            nights: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  night: { type: "integer" },
+                  suggestion: { type: "string" }
+                },
+                required: ["night", "suggestion"]
+              }
+            }
+          },
+          required: ["nights"]
+        }
+      }
+    });
+
+    const nightly = {};
+    for (const n of input.nights || []) nightly[n.night] = n.suggestion;
+    res.json({ nightly });
+  } catch (err) {
+    console.error("[POST /api/accommodation/suggest] 오류:", err.message);
+    res.status(502).json({ error: err.message });
+  }
+});
+
+// AI 일정 자동 생성 (일자별 장소 리스트). stateless — 좌표는 붙이지 않고 이름/카테고리/시간만
+// 생성한다. 실제 위경도는 프론트에서 Google Places Text Search로 찾아 붙인 뒤 배치 저장한다.
+app.post("/api/itinerary/generate", async (req, res) => {
+  try {
+    const { city, country, start_date, end_date, style, request_text, accommodation } = req.body;
+    if (!city || !start_date || !end_date) {
+      return res.status(400).json({ error: "city, start_date, end_date는 필수입니다." });
+    }
+    const days = nightsBetween(start_date, end_date) + 1;
+    if (days < 1) return res.status(400).json({ error: "오는 날은 가는 날보다 늦어야 합니다." });
+
+    const input = await callClaude({
+      system:
+        "너는 여행 일정 플래너야. 주어진 여행지·기간·여행 스타일(휴양·미식·관광·쇼핑, 0~100)·사용자의 구체적 요청·숙소 정보를 " +
+        "참고해서 일자별로 방문할 장소 리스트를 만들어. 규칙: " +
+        "1) 하루에 3~5곳, 시간 순서대로(start_time, 24시간 HH:MM). 2) 이동 동선이 자연스럽도록 지리적으로 가까운 곳끼리 묶어. " +
+        "3) 카테고리는 tour(관광)/food(맛집)/cafe(카페)/shop(쇼핑) 중 하나. 이동/숙소 항목은 만들지 마. " +
+        "4) 사용자가 특정 지역·음식·활동을 언급했으면 최대한 반영해. " +
+        "5) 장소 이름은 지도 검색(장소명 + 도시명)으로 실제 찾아질 법한, 그 지역에 있을 법한 구체적인 이름으로 적어 " +
+        "(예: '맛있는 식당' 같은 일반 명사 대신 실존 가능성이 높은 고유명사 스타일로). " +
+        "6) notes는 한 줄(20자 내외)로 왜 추천하는지/뭘 하면 좋은지.",
+      messages: [
+        {
+          role: "user",
+          content: JSON.stringify({
+            city, country, days,
+            style: style || {},
+            request: request_text || "(특별한 요청 없음)",
+            accommodation: accommodation || {}
+          })
+        }
+      ],
+      maxTokens: Math.min(4096, 300 + 450 * days),
+      tool: {
+        name: "set_itinerary",
+        description: "일자별 방문 장소 리스트를 반환한다.",
+        input_schema: {
+          type: "object",
+          properties: {
+            days: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  day: { type: "integer" },
+                  items: {
+                    type: "array",
+                    items: {
+                      type: "object",
+                      properties: {
+                        name: { type: "string" },
+                        category: { type: "string", enum: ["tour", "food", "cafe", "shop"] },
+                        start_time: { type: "string", description: "HH:MM, 24시간제" },
+                        duration_minutes: { type: "integer" },
+                        notes: { type: "string" }
+                      },
+                      required: ["name", "category", "start_time"]
+                    }
+                  }
+                },
+                required: ["day", "items"]
+              }
+            }
+          },
+          required: ["days"]
+        }
+      }
+    });
+
+    res.json({ days: input.days || [] });
+  } catch (err) {
+    console.error("[POST /api/itinerary/generate] 오류:", err.message);
+    res.status(502).json({ error: err.message });
+  }
+});
+
+// 일정 항목 일괄 생성 (AI 생성 결과를 좌표까지 붙여 한 번에 저장할 때 사용)
+app.post("/api/trips/:code/items/batch", async (req, res) => {
+  try {
+    const trip = await findTripByCode(req.params.code);
+    if (!trip) return res.status(404).json({ error: "해당 코드의 여행을 찾을 수 없습니다." });
+
+    const { items } = req.body;
+    if (!Array.isArray(items) || items.length === 0) {
+      return res.status(400).json({ error: "items 배열은 필수입니다." });
+    }
+
+    const dayIndexes = [...new Set(items.map((i) => i.day_index))];
+    const { data: existing, error: existErr } = await supabase
+      .from("itinerary_items")
+      .select("day_index, sort_order")
+      .eq("trip_id", trip.id)
+      .in("day_index", dayIndexes);
+    if (existErr) throw existErr;
+
+    const maxByDay = {};
+    (existing || []).forEach((r) => {
+      maxByDay[r.day_index] = Math.max(maxByDay[r.day_index] ?? -1, r.sort_order);
+    });
+
+    const rows = items.map((it) => {
+      maxByDay[it.day_index] = (maxByDay[it.day_index] ?? -1) + 1;
+      return {
+        trip_id: trip.id,
+        day_index: it.day_index,
+        day_date: it.day_date,
+        category: it.category || "tour",
+        place_name: it.place_name,
+        address: it.address || null,
+        lat: it.lat ?? null,
+        lng: it.lng ?? null,
+        start_time: it.start_time || null,
+        duration_minutes: it.duration_minutes || null,
+        notes: it.notes || "",
+        is_added: false,
+        sort_order: maxByDay[it.day_index]
+      };
+    });
+
+    const { data, error } = await supabase.from("itinerary_items").insert(rows).select();
+    if (error) throw error;
+
+    res.status(201).json({ items: data.map((it) => ({ ...it, checkins: [] })) });
+  } catch (err) {
+    console.error("[POST /api/trips/:code/items/batch] 오류:", err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 여행 생성 + 생성자를 첫 참여자로 등록
+app.post("/api/trips", async (req, res) => {
+  try {
+    const {
+      name, city, country, start_date, end_date,
+      flight_out, flight_in, accommodation, style,
+      creator_client_id, creator_name
+    } = req.body;
+
+    if (!name || !start_date || !end_date || !creator_client_id || !creator_name) {
+      return res.status(400).json({ error: "name, start_date, end_date, creator_client_id, creator_name은 필수입니다." });
+    }
+
+    let trip = null;
+    for (let attempt = 0; attempt < 5 && !trip; attempt++) {
+      const join_code = makeJoinCode();
+      const { data, error } = await supabase
+        .from("trips")
+        .insert({
+          name, city, country, start_date, end_date,
+          flight_out, flight_in,
+          accommodation: accommodation || { mode: "none" },
+          style: style || {},
+          join_code
+        })
+        .select()
+        .single();
+      if (error && error.code !== "23505") throw error; // 23505 = unique_violation, join_code 충돌 시 재시도
+      if (data) trip = data;
+    }
+    if (!trip) throw new Error("참여 코드 생성에 계속 실패했습니다. 다시 시도해주세요.");
+
+    const { data: participant, error: partErr } = await supabase
+      .from("participants")
+      .insert({ trip_id: trip.id, client_id: creator_client_id, name: creator_name, color: PALETTE[0] })
+      .select()
+      .single();
+    if (partErr) throw partErr;
+
+    res.status(201).json({ trip, participant });
+  } catch (err) {
+    console.error("[POST /api/trips] 오류:", err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 코드로 트립 전체 상태 조회
+app.get("/api/trips/:code", async (req, res) => {
+  try {
+    const trip = await findTripByCode(req.params.code);
+    if (!trip) return res.status(404).json({ error: "해당 코드의 여행을 찾을 수 없습니다." });
+    const state = await loadTripState(trip);
+    res.json(state);
+  } catch (err) {
+    console.error("[GET /api/trips/:code] 오류:", err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 여행 설정 수정 (이름/도시/날짜/항공편/숙소/스타일). 날짜 범위가 바뀌면 기존 일정 항목의
+// day_date를 새 시작일 기준으로 다시 계산하고, 범위 밖으로 밀려난 항목은 마지막 날로 당겨서
+// (삭제하지 않고) 보존한다.
+app.put("/api/trips/:code", async (req, res) => {
+  try {
+    const trip = await findTripByCode(req.params.code);
+    if (!trip) return res.status(404).json({ error: "해당 코드의 여행을 찾을 수 없습니다." });
+
+    const { name, city, country, start_date, end_date, flight_out, flight_in, accommodation, style } = req.body;
+    if (!name || !start_date || !end_date) {
+      return res.status(400).json({ error: "name, start_date, end_date는 필수입니다." });
+    }
+    if (end_date < start_date) {
+      return res.status(400).json({ error: "오는 날은 가는 날보다 늦어야 합니다." });
+    }
+
+    const patch = { name, city, country, start_date, end_date };
+    if (flight_out !== undefined) patch.flight_out = flight_out;
+    if (flight_in !== undefined) patch.flight_in = flight_in;
+    if (accommodation !== undefined) patch.accommodation = accommodation;
+    if (style !== undefined) patch.style = style;
+
+    const { data: updatedTrip, error: updErr } = await supabase
+      .from("trips")
+      .update(patch)
+      .eq("id", trip.id)
+      .select()
+      .single();
+    if (updErr) throw updErr;
+
+    const newDayCount = nightsBetween(start_date, end_date) + 1;
+    const { data: items, error: itemsErr } = await supabase
+      .from("itinerary_items")
+      .select("id, day_index")
+      .eq("trip_id", trip.id);
+    if (itemsErr) throw itemsErr;
+
+    let movedItemCount = 0;
+    await Promise.all(
+      items.map((item) => {
+        const newDayIndex = Math.min(item.day_index, newDayCount);
+        if (newDayIndex !== item.day_index) movedItemCount++;
+        const d = new Date(start_date + "T00:00:00");
+        d.setDate(d.getDate() + (newDayIndex - 1));
+        const newDayDate = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+        return supabase
+          .from("itinerary_items")
+          .update({ day_index: newDayIndex, day_date: newDayDate })
+          .eq("id", item.id);
+      })
+    );
+
+    res.json({ trip: updatedTrip, movedItemCount });
+  } catch (err) {
+    console.error("[PUT /api/trips/:code] 오류:", err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 참여 코드로 입장 (없으면 새 참여자 등록, 있으면 이름만 갱신)
+app.post("/api/trips/:code/join", async (req, res) => {
+  try {
+    const { client_id, name } = req.body;
+    if (!client_id || !name) return res.status(400).json({ error: "client_id, name은 필수입니다." });
+
+    const trip = await findTripByCode(req.params.code);
+    if (!trip) return res.status(404).json({ error: "해당 코드의 여행을 찾을 수 없습니다." });
+
+    const existing = await getParticipant(trip.id, client_id);
+    if (existing) {
+      const { data, error } = await supabase
+        .from("participants")
+        .update({ name })
+        .eq("id", existing.id)
+        .select()
+        .single();
+      if (error) throw error;
+      return res.json({ trip, participant: data });
+    }
+
+    const { count, error: countErr } = await supabase
+      .from("participants")
+      .select("id", { count: "exact", head: true })
+      .eq("trip_id", trip.id);
+    if (countErr) throw countErr;
+
+    const { data: participant, error } = await supabase
+      .from("participants")
+      .insert({ trip_id: trip.id, client_id, name, color: PALETTE[(count || 0) % PALETTE.length] })
+      .select()
+      .single();
+    if (error) throw error;
+
+    res.status(201).json({ trip, participant });
+  } catch (err) {
+    console.error("[POST /api/trips/:code/join] 오류:", err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 일정 항목 추가
+app.post("/api/trips/:code/items", async (req, res) => {
+  try {
+    const trip = await findTripByCode(req.params.code);
+    if (!trip) return res.status(404).json({ error: "해당 코드의 여행을 찾을 수 없습니다." });
+
+    const {
+      day_index, day_date, category, place_name, address,
+      lat, lng, start_time, duration_minutes, notes, is_added
+    } = req.body;
+    if (day_index == null || !day_date || !place_name) {
+      return res.status(400).json({ error: "day_index, day_date, place_name은 필수입니다." });
+    }
+
+    const { data: maxRow } = await supabase
+      .from("itinerary_items")
+      .select("sort_order")
+      .eq("trip_id", trip.id)
+      .eq("day_index", day_index)
+      .order("sort_order", { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    const nextOrder = maxRow ? maxRow.sort_order + 1 : 0;
+
+    const { data: item, error } = await supabase
+      .from("itinerary_items")
+      .insert({
+        trip_id: trip.id, day_index, day_date,
+        category: category || "tour", place_name, address,
+        lat, lng, start_time, duration_minutes, notes,
+        is_added: !!is_added, sort_order: nextOrder
+      })
+      .select()
+      .single();
+    if (error) throw error;
+
+    res.status(201).json({ item: { ...item, checkins: [] } });
+  } catch (err) {
+    console.error("[POST /api/trips/:code/items] 오류:", err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 일차 내 순서 일괄 변경 (드래그 재정렬)
+// 주의: Express는 라우트를 등록 순서대로 매칭한다. "/items/reorder"는 "/items/:itemId"와도
+// 매칭되므로(itemId="reorder"), 아래 :itemId 라우트보다 반드시 먼저 등록해야 한다.
+app.put("/api/trips/:code/items/reorder", async (req, res) => {
+  try {
+    const trip = await findTripByCode(req.params.code);
+    if (!trip) return res.status(404).json({ error: "해당 코드의 여행을 찾을 수 없습니다." });
+
+    const { order } = req.body; // 순서대로 나열된 itemId 배열
+    if (!Array.isArray(order) || order.length === 0) {
+      return res.status(400).json({ error: "order(itemId 배열)는 필수입니다." });
+    }
+
+    await Promise.all(
+      order.map((itemId, idx) =>
+        supabase
+          .from("itinerary_items")
+          .update({ sort_order: idx })
+          .eq("id", itemId)
+          .eq("trip_id", trip.id)
+      )
+    );
+
+    res.json({ ok: true });
+  } catch (err) {
+    console.error("[PUT /api/trips/:code/items/reorder] 오류:", err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 일정 항목 수정 (내용/시간/일차 이동 등)
+app.put("/api/trips/:code/items/:itemId", async (req, res) => {
+  try {
+    const trip = await findTripByCode(req.params.code);
+    if (!trip) return res.status(404).json({ error: "해당 코드의 여행을 찾을 수 없습니다." });
+
+    const fields = [
+      "day_index", "day_date", "category", "place_name", "address",
+      "lat", "lng", "start_time", "duration_minutes", "notes"
+    ];
+    const patch = {};
+    for (const f of fields) if (req.body[f] !== undefined) patch[f] = req.body[f];
+
+    const { data, error } = await supabase
+      .from("itinerary_items")
+      .update(patch)
+      .eq("id", req.params.itemId)
+      .eq("trip_id", trip.id)
+      .select()
+      .maybeSingle();
+    if (error) throw error;
+    if (!data) return res.status(404).json({ error: "해당 일정 항목을 찾을 수 없습니다." });
+
+    res.json({ item: data });
+  } catch (err) {
+    console.error("[PUT /api/trips/:code/items/:itemId] 오류:", err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 방문 상태 변경 (체크인 / 건너뛰기 / 되돌리기)
+app.patch("/api/trips/:code/items/:itemId/status", async (req, res) => {
+  try {
+    const trip = await findTripByCode(req.params.code);
+    if (!trip) return res.status(404).json({ error: "해당 코드의 여행을 찾을 수 없습니다." });
+
+    const { client_id, status } = req.body;
+    if (!client_id || !["planned", "visited", "skipped"].includes(status)) {
+      return res.status(400).json({ error: "client_id와 status(planned/visited/skipped)는 필수입니다." });
+    }
+
+    const participant = await getParticipant(trip.id, client_id);
+    if (!participant) return res.status(403).json({ error: "이 여행에 먼저 참여해주세요." });
+
+    const { data: item, error } = await supabase
+      .from("itinerary_items")
+      .update({ status })
+      .eq("id", req.params.itemId)
+      .eq("trip_id", trip.id)
+      .select()
+      .maybeSingle();
+    if (error) throw error;
+    if (!item) return res.status(404).json({ error: "해당 일정 항목을 찾을 수 없습니다." });
+
+    if (status === "visited") {
+      const { error: checkinErr } = await supabase
+        .from("checkins")
+        .upsert(
+          { item_id: item.id, participant_id: participant.id },
+          { onConflict: "item_id,participant_id", ignoreDuplicates: true }
+        );
+      if (checkinErr) throw checkinErr;
+    } else {
+      await supabase.from("checkins").delete().eq("item_id", item.id);
+    }
+
+    const { data: checkinRows, error: cErr } = await supabase
+      .from("checkins")
+      .select("checked_in_at, participants(id, name, color)")
+      .eq("item_id", item.id);
+    if (cErr) throw cErr;
+
+    res.json({
+      item: {
+        ...item,
+        checkins: checkinRows.map((c) => ({
+          participantId: c.participants.id,
+          name: c.participants.name,
+          color: c.participants.color,
+          checkedInAt: c.checked_in_at
+        }))
+      }
+    });
+  } catch (err) {
+    console.error("[PATCH /api/trips/:code/items/:itemId/status] 오류:", err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 일정 항목 삭제
+app.delete("/api/trips/:code/items/:itemId", async (req, res) => {
+  try {
+    const trip = await findTripByCode(req.params.code);
+    if (!trip) return res.status(404).json({ error: "해당 코드의 여행을 찾을 수 없습니다." });
+
+    const { error } = await supabase
+      .from("itinerary_items")
+      .delete()
+      .eq("id", req.params.itemId)
+      .eq("trip_id", trip.id);
+    if (error) throw error;
+
+    res.status(204).send();
+  } catch (err) {
+    console.error("[DELETE /api/trips/:code/items/:itemId] 오류:", err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+module.exports = app;

@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TripFlow · 여행 일정 관리</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="landing-wrap">
+  <div class="landing-card">
+    <div class="landing-form">
+      <div class="mode-tabs">
+        <button class="mode-tab active" id="tabCreate">새 여행 만들기</button>
+        <button class="mode-tab" id="tabJoin">코드로 참여하기</button>
+      </div>
+
+      <div id="createPane">
+        <div class="kicker">NEW TRIP</div>
+        <h1 style="margin:0 0 26px;font-size:26px;font-weight:800;letter-spacing:-.4px">어디로 떠나시나요?</h1>
+        <div class="form-fields">
+          <div>
+            <div class="field-label">여행 이름</div>
+            <input class="field-input" id="fName" placeholder="예: 제주도 여행" maxlength="60">
+          </div>
+          <div style="display:flex;gap:10px">
+            <div style="flex:1">
+              <div class="field-label">도시</div>
+              <input class="field-input" id="fCity" placeholder="예: 제주도">
+            </div>
+            <div style="flex:1">
+              <div class="field-label">국가 <span style="color:var(--text-disabled);font-weight:500">(선택)</span></div>
+              <input class="field-input" id="fCountry" placeholder="예: 대한민국">
+            </div>
+          </div>
+          <div>
+            <div class="field-label">날짜</div>
+            <div class="date-row">
+              <button type="button" class="date-btn active" id="btnStart">
+                <div class="lbl">가는 날</div><div class="val" id="startLabel">선택하기</div>
+              </button>
+              <span style="color:var(--handle)">→</span>
+              <button type="button" class="date-btn" id="btnEnd">
+                <div class="lbl">오는 날</div><div class="val" id="endLabel">선택하기</div>
+              </button>
+              <span class="nights-pill" id="nightsPill">기간 미정</span>
+            </div>
+            <div class="cal-panel" id="calPanel" style="display:none">
+              <div class="cal-head">
+                <button type="button" class="cal-nav" id="calPrev">‹</button>
+                <div class="cal-title" id="calTitle"></div>
+                <button type="button" class="cal-nav" id="calNext">›</button>
+              </div>
+              <div class="cal-grid" id="calWeekdays"></div>
+              <div class="cal-grid" id="calCells" style="margin-top:2px"></div>
+              <div class="cal-foot">
+                <span class="cal-hint">가는 날 → 오는 날 순서로 눌러 기간을 고르세요</span>
+                <button type="button" class="btn btn-dark" id="calClose">확인</button>
+              </div>
+            </div>
+          </div>
+          <div>
+            <div class="field-label">항공편 <span style="color:var(--text-disabled);font-weight:500">(선택 · 왕복)</span></div>
+            <div style="display:flex;flex-direction:column;gap:8px">
+              <div class="flight-block">
+                <div class="flabel"><span>↗</span>가는 편</div>
+                <div class="frow">
+                  <input type="date" id="fFlightOutDate">
+                  <input type="time" id="fFlightOutTime">
+                </div>
+                <input class="note-input" id="fFlightOutNote" placeholder="항공사/편명 · 구간 (예: KE1223 · 김포 → 제주)">
+              </div>
+              <div class="flight-block">
+                <div class="flabel"><span>↘</span>오는 편</div>
+                <div class="frow">
+                  <input type="date" id="fFlightInDate">
+                  <input type="time" id="fFlightInTime">
+                </div>
+                <input class="note-input" id="fFlightInNote" placeholder="항공사/편명 · 구간 (예: KE1246 · 제주 → 김포)">
+              </div>
+            </div>
+            <div style="font-size:11px;color:var(--text-muted);margin-top:6px">가는 편 날짜/시간은 나중에 1일차 시작 시간에 자동 반영될 예정이에요</div>
+          </div>
+          <div>
+            <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px">
+              <span class="field-label" style="margin-bottom:0">숙소</span>
+              <span style="font-size:11px;color:var(--text-disabled)">일정에 맞춰 일자별로 나눠 잡을 수 있어요</span>
+            </div>
+            <div class="seg-tabs" id="stayTabs">
+              <button type="button" class="seg-tab active" data-mode="single">한 곳에서 계속</button>
+              <button type="button" class="seg-tab" data-mode="nightly">일자별 다른 숙소</button>
+              <button type="button" class="seg-tab" data-mode="none">아직 미정</button>
+            </div>
+            <div id="staySingle">
+              <input class="field-input" id="fStaySingle" placeholder="숙소 이름 또는 지역">
+            </div>
+            <div id="stayNightly" style="display:none;flex-direction:column;gap:7px"></div>
+            <button type="button" class="ai-suggest-btn" id="stayAiBtnNightly" style="display:none;margin-top:7px">✨ AI로 숙소 추천받기</button>
+            <div id="stayNone" style="display:none;background:#fff;border:1px solid var(--border);border-radius:16px;padding:16px;align-items:center;gap:14px">
+              <div style="flex:1">
+                <div style="font-size:12.5px;font-weight:700">숙소를 아직 안 정했어요</div>
+                <div style="font-size:11.5px;color:var(--text-muted);margin-top:3px;line-height:1.5">일정과 여행 스타일에 맞춰 일자별 숙소를 추천해 드려요.<br>추천 후에도 직접 바꿀 수 있어요.</div>
+              </div>
+              <button type="button" class="ai-suggest-cta" id="stayAiBtnNone">✨ AI로 숙소 추천받기</button>
+            </div>
+          </div>
+          <div>
+            <div class="field-label">여행 스타일</div>
+            <div class="style-box">
+              <div class="style-row"><span>휴양</span><input type="range" min="0" max="100" value="40" id="sRest" style="accent-color:#6C9BE8"><span class="style-val" style="color:#6C9BE8" id="sRestVal">40</span></div>
+              <div class="style-row"><span>미식</span><input type="range" min="0" max="100" value="75" id="sFood" style="accent-color:#F0857A"><span class="style-val" style="color:#F0857A" id="sFoodVal">75</span></div>
+              <div class="style-row"><span>관광</span><input type="range" min="0" max="100" value="60" id="sSight" style="accent-color:#54B98A"><span class="style-val" style="color:#54B98A" id="sSightVal">60</span></div>
+              <div class="style-row"><span>쇼핑</span><input type="range" min="0" max="100" value="30" id="sShop" style="accent-color:#A98BDB"><span class="style-val" style="color:#A98BDB" id="sShopVal">30</span></div>
+            </div>
+          </div>
+          <div>
+            <div class="field-label">✨ 어떤 여행을 원하시나요? <span style="color:var(--text-disabled);font-weight:500">(선택)</span></div>
+            <textarea class="field-input" id="fRequestText" rows="3" style="resize:vertical" placeholder="예: 애월읍 카페 위주로 여유롭게, 흑돼지는 꼭 먹고 싶어요"></textarea>
+            <div style="font-size:11px;color:var(--text-muted);margin-top:6px">가고 싶은 지역·음식·활동을 적어주시면 AI가 일정에 반영해요</div>
+          </div>
+          <div>
+            <div class="field-label">내 이름</div>
+            <input class="field-input" id="fMyName" placeholder="함께 볼 사람들에게 보여질 이름">
+          </div>
+        </div>
+      </div>
+
+      <div id="joinPane" style="display:none">
+        <div class="kicker">JOIN TRIP</div>
+        <h1 style="margin:0 0 26px;font-size:26px;font-weight:800;letter-spacing:-.4px">참여 코드가 있나요?</h1>
+        <div class="join-box">
+          <div>
+            <div class="field-label">참여 코드</div>
+            <input class="field-input" id="jCode" placeholder="예: 7K2X9P" style="text-transform:uppercase;letter-spacing:2px;font-weight:700">
+          </div>
+          <div>
+            <div class="field-label">내 이름</div>
+            <input class="field-input" id="jName" placeholder="함께 볼 사람들에게 보여질 이름">
+          </div>
+          <button class="btn btn-primary" id="joinBtn" style="margin-top:6px">참여하기</button>
+        </div>
+      </div>
+
+      <div id="formError" class="error-banner" style="display:none;margin-left:0"></div>
+    </div>
+
+    <div class="landing-summary" id="summaryPane">
+      <div class="summary-card">
+        <div class="kicker" style="margin-bottom:10px">요약</div>
+        <div class="summary-row"><span>여행지</span><b id="sumCity">-</b></div>
+        <div class="summary-row"><span>기간</span><b id="sumRange">-</b></div>
+        <div class="summary-row"><span>숙소</span><b id="sumStay">-</b></div>
+        <div class="summary-row" style="align-items:center"><span>동행</span><span id="sumMembers"></span></div>
+        <div class="summary-divider"></div>
+        <div id="sumTags"></div>
+      </div>
+      <button class="btn btn-primary" id="createBtn">✨ AI 일정 생성</button>
+      <div style="font-size:11.5px;color:var(--text-muted);text-align:center;line-height:1.5">동행자의 스타일을 함께 반영해 일차별 동선을 만들어요.<br>생성 후 자유롭게 편집할 수 있어요.</div>
+    </div>
+  </div>
+</div>
+
+<div id="genOverlay" style="display:none;position:fixed;inset:0;background:rgba(251,250,247,.96);z-index:50;flex-direction:column;align-items:center;justify-content:center;gap:22px">
+  <div style="width:34px;height:34px;border:3px solid var(--day-1-tint);border-top-color:var(--day-1);border-radius:50%;animation:spin 1s linear infinite"></div>
+  <div id="genPhrase" style="font-size:15px;font-weight:700;color:var(--text-primary)">여행 정보를 준비하는 중...</div>
+  <div id="genNote" style="font-size:11.5px;color:var(--text-muted)">보통 20~30초 정도 걸려요</div>
+</div>
+
+<script src="config.js"></script>
+<script src="shared.js"></script>
+<script src="index.js"></script>
+</body>
+</html>

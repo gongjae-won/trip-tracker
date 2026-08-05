@@ -1,0 +1,976 @@
+const qs = new URLSearchParams(window.location.search);
+const TRIP_CODE = (qs.get("code") || "").toUpperCase();
+
+const A = {
+  screen: "edit",
+  activeDay: 1,
+  mapFilter: 0,
+  mapPct: 46,
+  tripState: null, // { trip, participants, items }
+  map: null,
+  mapMarkers: [],
+  mapRenderers: [],
+  selectedItemId: null
+};
+
+const el = (id) => document.getElementById(id);
+
+// new Date(...).toISOString()는 UTC로 변환하므로 UTC+ 시간대에서는 날짜가 하루 당겨진다.
+// 로컬 연/월/일 getter로 직접 조립해 이 문제를 피한다.
+function toLocalIso(d) {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+function dayDate(dayIndex) {
+  const d = new Date(A.tripState.trip.start_date + "T00:00:00");
+  d.setDate(d.getDate() + (dayIndex - 1));
+  return toLocalIso(d);
+}
+function daysCount() {
+  const t = A.tripState.trip;
+  return Math.round((new Date(t.end_date) - new Date(t.start_date)) / 86400000) + 1;
+}
+function itemsForDay(dayIndex) {
+  return A.tripState.items.filter((i) => i.day_index === dayIndex).sort((a, b) => a.sort_order - b.sort_order);
+}
+function myParticipant() {
+  const cid = getClientId();
+  return A.tripState.participants.find((p) => p.client_id === cid);
+}
+function fmtTime(t) {
+  if (!t) return "";
+  return t.slice(0, 5);
+}
+function fmtDuration(min) {
+  if (!min) return "";
+  if (min < 60) return `${min}분`;
+  const h = Math.floor(min / 60), m = min % 60;
+  return m ? `${h}시간 ${m}분` : `${h}시간`;
+}
+function todayIso() {
+  return toLocalIso(new Date());
+}
+function currentDayIndex() {
+  const t = A.tripState.trip;
+  const today = todayIso();
+  if (today < t.start_date) return 1;
+  if (today > t.end_date) return daysCount();
+  return Math.round((new Date(today) - new Date(t.start_date)) / 86400000) + 1;
+}
+
+// ---------------- 부트 ----------------
+async function boot() {
+  if (!TRIP_CODE) {
+    el("loadingState").textContent = "참여 코드가 없어요. 링크를 다시 확인해주세요.";
+    return;
+  }
+  try {
+    A.tripState = await apiFetch(`/api/trips/${TRIP_CODE}`);
+  } catch (err) {
+    el("loadingState").style.display = "none";
+    el("errorState").style.display = "";
+    el("errorState").textContent = err.message;
+    return;
+  }
+  A.activeDay = currentDayIndex();
+  if (!myParticipant()) {
+    showJoinGate();
+    return;
+  }
+  enterApp();
+}
+
+function showJoinGate() {
+  el("loadingState").style.display = "none";
+  const savedName = getSavedName();
+  openSheet(`
+    <div class="sheet-grab"></div>
+    <div class="sheet-title">${escapeHtml(A.tripState.trip.name)} 참여하기</div>
+    <div class="sheet-desc">이름을 입력하면 이 여행에 함께 참여할 수 있어요.</div>
+    <div style="margin-top:14px;display:flex;flex-direction:column;gap:10px">
+      <input class="field-input" id="gateName" placeholder="이름" value="${escapeHtml(savedName)}">
+      <button class="btn btn-primary" id="gateJoinBtn">참여하기</button>
+      <div id="gateError" class="error-banner" style="display:none;margin:0"></div>
+    </div>
+  `, { dismissable: false });
+  el("gateJoinBtn").addEventListener("click", async () => {
+    const name = el("gateName").value.trim();
+    if (!name) return;
+    el("gateJoinBtn").disabled = true;
+    try {
+      saveName(name);
+      const res = await apiFetch(`/api/trips/${TRIP_CODE}/join`, {
+        method: "POST",
+        body: JSON.stringify({ client_id: getClientId(), name })
+      });
+      A.tripState.participants.push(res.participant);
+      closeSheet();
+      enterApp();
+    } catch (err) {
+      el("gateError").style.display = "";
+      el("gateError").textContent = err.message;
+      el("gateJoinBtn").disabled = false;
+    }
+  });
+}
+
+function enterApp() {
+  el("loadingState").style.display = "none";
+  el("appBody").style.display = "flex";
+  renderHeader();
+  bindTabBar();
+  bindEditScreen();
+  bindResizeHandle();
+  el("inviteBtn").addEventListener("click", openInviteSheet);
+  el("settingsBtn").addEventListener("click", openSettingsSheet);
+  showScreen("edit");
+  loadGoogleMaps().then(() => { renderCurrentScreen(); }).catch((err) => {
+    console.error(err);
+    renderCurrentScreen();
+  });
+}
+
+async function refreshState() {
+  A.tripState = await apiFetch(`/api/trips/${TRIP_CODE}`);
+}
+
+// ---------------- 헤더 ----------------
+function renderHeader() {
+  const t = A.tripState.trip;
+  const range = fmtRange(t.start_date, t.end_date);
+  el("tripTitle").textContent = t.name;
+  el("tripSub").textContent = `${range.label} · 함께 편집 중`;
+  const stack = el("memberStack");
+  stack.innerHTML = A.tripState.participants
+    .map((p) => `<span class="avatar" style="background:${p.color}">${initials(p.name)}</span>`)
+    .join("");
+}
+
+// ---------------- 화면 전환 ----------------
+function bindTabBar() {
+  document.querySelectorAll(".tab-bar button").forEach((btn) => {
+    btn.addEventListener("click", () => showScreen(btn.dataset.screen));
+  });
+}
+function showScreen(screen) {
+  A.screen = screen;
+  el("screenEdit").style.display = screen === "edit" ? "flex" : "none";
+  el("screenMap").style.display = screen === "map" ? "flex" : "none";
+  el("screenToday").style.display = screen === "today" ? "flex" : "none";
+  document.querySelectorAll(".tab-bar button").forEach((btn) => {
+    const active = btn.dataset.screen === screen;
+    btn.classList.toggle("active", active);
+    btn.querySelector(".dot").style.background = active ? dayColor(A.activeDay).base : "transparent";
+  });
+  renderCurrentScreen();
+}
+function renderCurrentScreen() {
+  if (!A.tripState) return;
+  if (A.screen === "edit") renderEditScreen();
+  else if (A.screen === "map") renderMapScreen();
+  else if (A.screen === "today") renderTodayScreen();
+}
+
+// ---------------- 지도 공용 ----------------
+function ensureMapCanvas() {
+  if (A.map) return A.map;
+  const div = document.createElement("div");
+  div.id = "gmapCanvas";
+  div.style.position = "absolute";
+  div.style.inset = "0";
+  div.style.width = "100%";
+  div.style.height = "100%";
+  A.map = new google.maps.Map(div, {
+    center: { lat: 33.4, lng: 126.5 },
+    zoom: 10,
+    disableDefaultUI: true,
+    zoomControl: true
+  });
+  A.mapDiv = div;
+  return A.map;
+}
+function attachMapTo(container) {
+  if (!window.google || !window.google.maps) return;
+  ensureMapCanvas();
+  container.appendChild(A.mapDiv);
+  google.maps.event.trigger(A.map, "resize");
+}
+function clearMapOverlays() {
+  A.mapMarkers.forEach((m) => m.setMap(null));
+  A.mapMarkers = [];
+  A.mapRenderers.forEach((r) => r.setMap(null));
+  A.mapRenderers = [];
+}
+function pinIconUrl({ color, text, shape }) {
+  let shapeSvg;
+  let fg = "#fff";
+  if (shape === "stay") {
+    shapeSvg = `<rect x="2" y="2" width="22" height="22" rx="8" fill="#fff" stroke="${color}" stroke-width="2.5"/>`;
+    fg = "#4B4637";
+  } else if (shape === "added") {
+    shapeSvg = `<rect x="5" y="5" width="16" height="16" rx="4" fill="${color}" stroke="#fff" stroke-width="2" transform="rotate(45 13 13)"/>`;
+  } else if (shape === "planned") {
+    shapeSvg = `<circle cx="13" cy="13" r="10.5" fill="#fff" stroke="${color}" stroke-width="2.5"/>`;
+    fg = color;
+  } else {
+    shapeSvg = `<circle cx="13" cy="13" r="13" fill="${color}"/>`;
+  }
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="30" height="30" viewBox="0 0 26 26">${shapeSvg}<text x="13" y="17" text-anchor="middle" font-family="Arial,sans-serif" font-size="10.5" font-weight="800" fill="${fg}">${text}</text></svg>`;
+  return "data:image/svg+xml;charset=UTF-8," + encodeURIComponent(svg);
+}
+function iconForItem(item, orderNum) {
+  const color = dayColor(item.day_index).base;
+  if (item.category === "stay") return pinIconUrl({ color, text: "⌂", shape: "stay" });
+  if (item.is_added) return pinIconUrl({ color, text: "✦", shape: "added" });
+  if (item.status === "visited") return pinIconUrl({ color, text: "✓", shape: "visited" });
+  if (item.status === "skipped") return pinIconUrl({ color: "#CFCBC2", text: String(orderNum), shape: "visited" });
+  return pinIconUrl({ color, text: String(orderNum), shape: "planned" });
+}
+function placeMarkers(items, opts = {}) {
+  const bounds = new google.maps.LatLngBounds();
+  let any = false;
+  items.forEach((item, idx) => {
+    if (item.lat == null || item.lng == null) return;
+    any = true;
+    const pos = { lat: item.lat, lng: item.lng };
+    bounds.extend(pos);
+    const marker = new google.maps.Marker({
+      position: pos,
+      map: A.map,
+      title: item.place_name,
+      icon: { url: iconForItem(item, idx + 1), scaledSize: new google.maps.Size(30, 30), anchor: new google.maps.Point(15, 15) },
+      opacity: opts.opacity || 1
+    });
+    if (opts.onClick) marker.addListener("click", () => opts.onClick(item));
+    A.mapMarkers.push(marker);
+  });
+  return { bounds, any };
+}
+async function drawRoute(items, color, opts = {}) {
+  const pts = items.filter((i) => i.lat != null && i.lng != null);
+  if (pts.length < 2) return null;
+  try {
+    const ds = new google.maps.DirectionsService();
+    const dr = new google.maps.DirectionsRenderer({
+      map: A.map,
+      suppressMarkers: true,
+      polylineOptions: { strokeColor: color, strokeWeight: 3.5, strokeOpacity: opts.opacity || 0.95 }
+    });
+    const waypoints = pts.slice(1, -1).map((p) => ({ location: { lat: p.lat, lng: p.lng }, stopover: true }));
+    const result = await ds.route({
+      origin: { lat: pts[0].lat, lng: pts[0].lng },
+      destination: { lat: pts[pts.length - 1].lat, lng: pts[pts.length - 1].lng },
+      waypoints,
+      travelMode: google.maps.TravelMode.DRIVING
+    });
+    dr.setDirections(result);
+    A.mapRenderers.push(dr);
+    if (opts.withLabels) {
+      const legs = result.routes[0].legs;
+      legs.forEach((leg) => {
+        const mid = leg.steps[Math.floor(leg.steps.length / 2)]?.start_location || leg.start_location;
+        const label = new google.maps.Marker({
+          position: mid,
+          map: A.map,
+          icon: { url: "data:image/svg+xml;charset=UTF-8," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"></svg>"'), scaledSize: new google.maps.Size(1, 1) },
+          label: { text: `차 ${leg.duration.text.replace("분", "분").replace(" ", "")}`, color: "#6E6754", fontSize: "10px", fontWeight: "700", className: "seg-label" }
+        });
+        A.mapMarkers.push(label);
+      });
+    }
+    return result;
+  } catch (err) {
+    console.warn("[drawRoute] Directions 실패, 직선으로 대체:", err.message);
+    const line = new google.maps.Polyline({ path: pts.map((p) => ({ lat: p.lat, lng: p.lng })), strokeColor: color, strokeWeight: 3, strokeOpacity: opts.opacity || 0.9, map: A.map });
+    A.mapRenderers.push(line);
+    return null;
+  }
+}
+
+// ---------------- 일정 편집 화면 ----------------
+function bindEditScreen() {
+  el("goMapFullBtn").addEventListener("click", () => showScreen("map"));
+  el("addItemBtn").addEventListener("click", () => openAddSheet(A.activeDay));
+}
+// #appBody 체인이 min-height(정해지지 않은 높이)로 늘어나는 flex 레이아웃이라, 자손에 height:%를
+// 그대로 주면 브라우저가 0으로 계산해버린다(CSS 퍼센트 하이트 스펙 특성). 그래서 px로 직접 계산한다.
+function applyMapBoxHeight() {
+  const vh = window.innerHeight || 800;
+  el("editMapBox").style.height = Math.round((vh * A.mapPct) / 100) + "px";
+}
+
+function bindResizeHandle() {
+  const handle = el("resizeHandle");
+  let startY = 0, startPct = A.mapPct, dragging = false;
+  handle.addEventListener("pointerdown", (e) => {
+    dragging = true; startY = e.clientY; startPct = A.mapPct;
+    handle.setPointerCapture(e.pointerId);
+  });
+  handle.addEventListener("pointermove", (e) => {
+    if (!dragging) return;
+    const dy = e.clientY - startY;
+    const vh = window.innerHeight || 800;
+    let pct = startPct + (dy / vh) * 100;
+    pct = Math.max(24, Math.min(62, pct));
+    A.mapPct = pct;
+    applyMapBoxHeight();
+    if (A.map) google.maps.event.trigger(A.map, "resize");
+  });
+  handle.addEventListener("pointerup", () => { dragging = false; });
+}
+
+function renderEditScreen() {
+  applyMapBoxHeight();
+  attachMapTo(el("editMapBox"));
+
+  const dc = dayColor(A.activeDay);
+  el("editMapLabel").textContent = `Day ${A.activeDay} · ${fmtDate(dayDate(A.activeDay))}`;
+  el("editMapLabel").style.color = dc.base;
+
+  renderDayTabs(el("editDayTabs"), A.activeDay, (d) => { A.activeDay = d; renderEditScreen(); });
+
+  const items = itemsForDay(A.activeDay);
+  const list = el("itemList");
+  list.innerHTML = "";
+  if (items.length === 0) {
+    list.innerHTML = '<div class="empty-state">아직 등록된 장소가 없어요.<br>아래 버튼으로 장소를 추가해보세요.</div>';
+  } else {
+    items.forEach((item, idx) => list.appendChild(renderItemCard(item, idx + 1)));
+  }
+
+  clearMapOverlays();
+  if (window.google && window.google.maps) {
+    const { bounds, any } = placeMarkers(items, { onClick: (it) => { document.getElementById("card-" + it.id)?.scrollIntoView({ block: "center", behavior: "smooth" }); } });
+    drawRoute(items, dc.base, {});
+    if (any) A.map.fitBounds(bounds, 40);
+  }
+}
+
+function renderDayTabs(container, activeDay, onPick) {
+  container.innerHTML = "";
+  for (let d = 1; d <= daysCount(); d++) {
+    const dc = dayColor(d);
+    const btn = document.createElement("button");
+    btn.className = "chip day-tab" + (d === activeDay ? " active" : "");
+    btn.style.background = d === activeDay ? dc.base : "#fff";
+    btn.innerHTML = `<span class="dot" style="background:${d === activeDay ? "#fff" : dc.base}"></span>Day ${d}`;
+    btn.addEventListener("click", () => onPick(d));
+    container.appendChild(btn);
+  }
+}
+
+function renderItemCard(item, orderNum) {
+  const dc = dayColor(item.day_index);
+  const cat = CATEGORIES[item.category] || CATEGORIES.tour;
+  const card = document.createElement("div");
+  card.className = "item-card";
+  card.id = "card-" + item.id;
+  card.draggable = true;
+  card.dataset.id = item.id;
+  const metaParts = [fmtTime(item.start_time), fmtDuration(item.duration_minutes), cat.label].filter(Boolean);
+  const skipped = item.status === "skipped";
+  card.innerHTML = `
+    <div class="handle">⠿</div>
+    <div class="icon-tile" style="background:${dc.tint}">${cat.emoji}</div>
+    <div class="body">
+      <div class="name-row">
+        <span class="pname" style="${skipped ? "text-decoration:line-through;color:var(--text-placeholder)" : ""}">${escapeHtml(item.place_name)}</span>
+        ${item.is_added ? '<span class="badge badge-added">즉흥</span>' : '<span class="badge badge-user">직접 추가</span>'}
+        ${item.status === "visited" ? '<span class="badge" style="background:' + dc.tint + ';color:' + dc.base + '">방문 완료 ✓</span>' : ""}
+      </div>
+      <div class="meta">${metaParts.join(" · ") || "시간 미정"}</div>
+    </div>
+    <div class="num" style="border-color:${dc.base};color:${dc.base}">${orderNum}</div>
+  `;
+  card.addEventListener("dragstart", () => card.classList.add("dragging"));
+  card.addEventListener("dragend", async () => {
+    card.classList.remove("dragging");
+    const ids = Array.from(el("itemList").querySelectorAll(".item-card")).map((c) => c.dataset.id);
+    try {
+      await apiFetch(`/api/trips/${TRIP_CODE}/items/reorder`, { method: "PUT", body: JSON.stringify({ order: ids }) });
+      await refreshState();
+      renderEditScreen();
+    } catch (err) { console.error(err); }
+  });
+  card.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    const dragging = el("itemList").querySelector(".dragging");
+    if (!dragging || dragging === card) return;
+    const rect = card.getBoundingClientRect();
+    const before = e.clientY < rect.top + rect.height / 2;
+    card.parentNode.insertBefore(dragging, before ? card : card.nextSibling);
+  });
+  return card;
+}
+
+// ---------------- 지도 전체화면 ----------------
+function renderMapScreen() {
+  attachMapTo(el("mapFullBox"));
+  clearMapOverlays();
+
+  const chips = el("mapFilterChips");
+  chips.innerHTML = "";
+  const allChip = document.createElement("button");
+  allChip.className = "chip filter-chip" + (A.mapFilter === 0 ? " active" : "");
+  allChip.textContent = "전체";
+  allChip.addEventListener("click", () => { A.mapFilter = 0; renderMapScreen(); });
+  chips.appendChild(allChip);
+  for (let d = 1; d <= daysCount(); d++) {
+    const dc = dayColor(d);
+    const chip = document.createElement("button");
+    chip.className = "chip filter-chip" + (A.mapFilter === d ? " active" : "");
+    chip.innerHTML = `<span class="dot" style="background:${dc.base}"></span>Day ${d}`;
+    chip.addEventListener("click", () => { A.mapFilter = d; renderMapScreen(); });
+    chips.appendChild(chip);
+  }
+
+  if (!window.google || !window.google.maps) return;
+  const bounds = new google.maps.LatLngBounds();
+  let any = false;
+
+  const onClick = (item) => showMiniCard(item);
+
+  if (A.mapFilter === 0) {
+    for (let d = 1; d <= daysCount(); d++) {
+      const items = itemsForDay(d);
+      const r = placeMarkers(items, { opacity: 0.85, onClick });
+      if (r.any) { any = true; bounds.union ? bounds.union(r.bounds) : items.forEach((i) => i.lat != null && bounds.extend({ lat: i.lat, lng: i.lng })); }
+      drawRoute(items, dayColor(d).base, { opacity: 0.8 });
+    }
+  } else {
+    const items = itemsForDay(A.mapFilter);
+    const r = placeMarkers(items, { onClick });
+    any = r.any;
+    items.forEach((i) => i.lat != null && bounds.extend({ lat: i.lat, lng: i.lng }));
+    drawRoute(items, dayColor(A.mapFilter).base, { withLabels: true });
+  }
+  if (any) A.map.fitBounds(bounds, 50);
+}
+
+function showMiniCard(item) {
+  A.selectedItemId = item.id;
+  const existing = document.querySelector(".mini-card");
+  if (existing) existing.remove();
+  const dc = dayColor(item.day_index);
+  const cat = CATEGORIES[item.category] || CATEGORIES.tour;
+  const stMap = {
+    planned: ["예정", "var(--surface-soft-2)", "var(--text-secondary)"],
+    visited: ["방문 완료 ✓", dc.tint, dc.base],
+    skipped: ["건너뜀", "var(--surface-soft-2)", "var(--text-placeholder)"]
+  };
+  const [stLabel, stBg, stFg] = stMap[item.status] || stMap.planned;
+  const byText = item.checkins.length ? item.checkins.map((c) => c.name).join(", ") + " 체크인" : "";
+  const card = document.createElement("div");
+  card.className = "mini-card pop-in";
+  card.innerHTML = `
+    <div class="photo">photo</div>
+    <div style="flex:1;min-width:0">
+      <div style="display:flex;align-items:center;gap:6px"><span style="font-weight:800;font-size:14px">${escapeHtml(item.place_name)}</span><span style="font-size:14px">${cat.emoji}</span></div>
+      <div style="font-size:11.5px;color:var(--text-muted);margin-top:2px">Day ${item.day_index} · ${fmtTime(item.start_time) || "시간 미정"}${item.duration_minutes ? " · " + fmtDuration(item.duration_minutes) : ""}</div>
+      <div style="display:flex;align-items:center;gap:6px;margin-top:6px">
+        <span class="status-pill" style="background:${stBg};color:${stFg}">${stLabel}</span>
+        ${byText ? `<span style="font-size:10.5px;color:var(--text-muted)">${escapeHtml(byText)}</span>` : ""}
+      </div>
+    </div>
+    <button class="close">✕</button>
+  `;
+  card.querySelector(".close").addEventListener("click", () => card.remove());
+  el("mapFullBox").appendChild(card);
+}
+
+// ---------------- 오늘 모드 ----------------
+function renderTodayScreen() {
+  const dayIndex = currentDayIndex();
+  const dc = dayColor(dayIndex);
+  const items = itemsForDay(dayIndex).sort((a, b) => (a.start_time || "99:99").localeCompare(b.start_time || "99:99") || a.sort_order - b.sort_order);
+  const total = items.length;
+  const done = items.filter((i) => i.status === "visited").length;
+
+  el("todayTitle").textContent = `오늘 · Day ${dayIndex}`;
+  const weekday = ["일", "월", "화", "수", "목", "금", "토"][new Date().getDay()];
+  const now = new Date();
+  el("todaySub").textContent = `${dayDate(dayIndex).slice(5).replace("-", ".")} (${weekday}) · 지금 ${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
+  el("todayFill").style.width = total ? `${Math.round((done / total) * 100)}%` : "0%";
+  el("todayFill").style.background = dc.base;
+  el("todayCount").textContent = `${done}/${total} 방문`;
+
+  const nowHHMM = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
+  const planned = items.filter((i) => i.status === "planned");
+  let nextId = null;
+  const upcoming = planned.find((i) => !i.start_time || fmtTime(i.start_time) >= nowHHMM);
+  nextId = (upcoming || planned[0] || {}).id;
+
+  const wrap = el("timelineInner");
+  wrap.innerHTML = '<div class="timeline-line"></div>';
+  if (items.length === 0) {
+    wrap.innerHTML += '<div class="empty-state">오늘 일정이 없어요.</div>';
+  }
+  items.forEach((item) => wrap.appendChild(renderTimelineCard(item, dc, item.id === nextId)));
+
+  el("addNowBtn").onclick = () => openAddSheet(dayIndex, { added: true });
+}
+
+function renderTimelineCard(item, dc, isNext) {
+  const cat = CATEGORIES[item.category] || CATEGORIES.tour;
+  const wrap = document.createElement("div");
+  wrap.style.position = "relative";
+
+  let dotStyle = "";
+  if (item.is_added) dotStyle = `border-radius:4px;background:${dc.base};border:2.5px solid #fff;transform:rotate(45deg)`;
+  else if (item.status === "visited") dotStyle = `border-radius:50%;background:${dc.base};border:2.5px solid ${dc.base}`;
+  else if (item.status === "skipped") dotStyle = `border-radius:50%;background:var(--skipped-grey);border:2.5px solid var(--skipped-grey)`;
+  else dotStyle = `border-radius:50%;background:#fff;border:2.5px solid ${dc.base}`;
+
+  let cardBg = "#fff", cardBorder = "1px solid var(--border)", opacity = "1";
+  if (item.status === "visited") { cardBg = dc.tint; cardBorder = "1px solid transparent"; }
+  if (item.status === "skipped") opacity = ".75";
+  if (isNext && item.status === "planned") cardBorder = `2px solid ${dc.base}`;
+
+  const skipped = item.status === "skipped";
+  let stChipHtml = "";
+  if (item.status === "visited") stChipHtml = `<span class="status-pill" style="background:#fff;color:${dc.base}">방문 완료 ✓</span>`;
+  else if (item.status === "skipped") stChipHtml = `<span class="status-pill" style="background:var(--surface-soft-2);color:var(--text-placeholder)">건너뜀</span>`;
+
+  const byAvatars = item.checkins.map((c) => `<span class="avatar" style="width:16px;height:16px;font-size:8.5px;background:${c.color};border:1.5px solid #fff">${initials(c.name)}</span>`).join("");
+
+  wrap.innerHTML = `
+    <div class="timeline-dot" style="${dotStyle}"></div>
+    <div class="timeline-card" style="background:${cardBg};border:${cardBorder};opacity:${opacity};box-shadow:var(--shadow-card)">
+      ${isNext && item.status === "planned" ? `<div class="next-pill" style="background:${dc.base}">▶ 다음 목적지</div>` : ""}
+      <div style="display:flex;align-items:center;gap:10px">
+        <div class="icon-tile" style="background:${dc.tint}">${cat.emoji}</div>
+        <div class="body" style="flex:1;min-width:0">
+          <div class="name-row">
+            <span class="pname" style="${skipped ? "text-decoration:line-through;color:var(--text-placeholder)" : ""}">${escapeHtml(item.place_name)}</span>
+            ${item.is_added ? '<span class="badge badge-added">즉흥</span>' : ""}
+          </div>
+          <div class="meta">${[fmtTime(item.start_time), fmtDuration(item.duration_minutes), cat.label].filter(Boolean).join(" · ") || "시간 미정"}</div>
+        </div>
+        <div style="display:flex;flex-direction:column;align-items:flex-end;gap:4px">${stChipHtml}<span style="display:flex">${byAvatars}</span></div>
+      </div>
+      ${item.status === "planned" ? `
+        <div class="timeline-actions">
+          <button class="checkin-btn" style="background:${dc.base};color:#fff">체크인 ✓</button>
+          <button class="skip-btn">건너뛰기</button>
+        </div>` : ""}
+      ${item.status === "skipped" ? `<div style="margin-top:8px"><button class="undo-btn" style="border:none;background:none;color:${dc.base};font-size:11.5px;font-weight:700;cursor:pointer;padding:0">되돌리기</button></div>` : ""}
+    </div>
+  `;
+  const checkinBtn = wrap.querySelector(".checkin-btn");
+  if (checkinBtn) checkinBtn.addEventListener("click", () => setStatus(item.id, "visited"));
+  const skipBtn = wrap.querySelector(".skip-btn");
+  if (skipBtn) skipBtn.addEventListener("click", () => setStatus(item.id, "skipped"));
+  const undoBtn = wrap.querySelector(".undo-btn");
+  if (undoBtn) undoBtn.addEventListener("click", () => setStatus(item.id, "planned"));
+  return wrap;
+}
+
+async function setStatus(itemId, status) {
+  try {
+    await apiFetch(`/api/trips/${TRIP_CODE}/items/${itemId}/status`, {
+      method: "PATCH",
+      body: JSON.stringify({ client_id: getClientId(), status })
+    });
+    await refreshState();
+    renderCurrentScreen();
+  } catch (err) {
+    alert(err.message);
+  }
+}
+
+// ---------------- 시트 (초대 / 장소 추가) ----------------
+function openSheet(html, { dismissable = true } = {}) {
+  const root = el("sheetRoot");
+  root.innerHTML = "";
+  if (dismissable) {
+    const overlay = document.createElement("div");
+    overlay.className = "sheet-overlay";
+    overlay.addEventListener("click", closeSheet);
+    root.appendChild(overlay);
+  }
+  const sheet = document.createElement("div");
+  sheet.className = "sheet pop-in";
+  sheet.innerHTML = html;
+  root.appendChild(sheet);
+  return sheet;
+}
+function closeSheet() { el("sheetRoot").innerHTML = ""; }
+
+function openInviteSheet() {
+  const link = `${window.location.origin}${window.location.pathname}?code=${TRIP_CODE}`;
+  const rows = A.tripState.participants
+    .map((p, idx) => `
+      <div class="member-row">
+        <span class="avatar" style="background:${p.color}">${initials(p.name)}</span>
+        <span class="mname">${escapeHtml(p.name)}</span>
+        <span class="mrole">${idx === 0 ? "만든 사람" : "참여 중"}</span>
+      </div>`)
+    .join("");
+  openSheet(`
+    <div class="sheet-grab"></div>
+    <div class="sheet-title">동행자 초대</div>
+    <div class="sheet-desc">링크를 받은 사람은 이름만 입력하면 함께 볼 수 있어요</div>
+    <div class="invite-link-box">
+      <span>${escapeHtml(link)}</span>
+      <button class="btn btn-dark" id="copyLinkBtn">복사</button>
+    </div>
+    <div style="display:flex;flex-direction:column;gap:10px;margin-top:16px">${rows}</div>
+  `);
+  el("copyLinkBtn").addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(link);
+      el("copyLinkBtn").textContent = "복사됨 ✓";
+      setTimeout(() => { const b = el("copyLinkBtn"); if (b) b.textContent = "복사"; }, 1800);
+    } catch (_) {
+      alert(link);
+    }
+  });
+}
+
+function showToast(msg) {
+  const wrap = document.createElement("div");
+  wrap.className = "toast pop-in";
+  wrap.style.position = "fixed";
+  wrap.style.top = "12px";
+  wrap.style.left = "50%";
+  wrap.style.transform = "translateX(-50%)";
+  wrap.style.zIndex = "30";
+  wrap.innerHTML = `<div class="pill">${escapeHtml(msg)}</div>`;
+  document.body.appendChild(wrap);
+  setTimeout(() => wrap.remove(), 3800);
+}
+
+function openSettingsSheet() {
+  const t = A.tripState.trip;
+  const styleTags = { rest: ["휴양", "#6C9BE8"], food: ["미식", "#F0857A"], sight: ["관광", "#54B98A"], shop: ["쇼핑", "#A98BDB"] };
+  const sliderRows = Object.entries(styleTags)
+    .map(([key, [label, color]]) => `
+      <div class="style-row">
+        <span>${label}</span>
+        <input type="range" min="0" max="100" id="stS_${key}" style="accent-color:${color}">
+        <span class="style-val" id="stSVal_${key}" style="color:${color}"></span>
+      </div>`)
+    .join("");
+
+  openSheet(`
+    <div class="sheet-grab"></div>
+    <div class="sheet-title">여행 설정</div>
+    <div class="sheet-desc">날짜를 바꾸면 범위 밖으로 밀려나는 일정은 마지막 날로 자동 이동해요</div>
+    <div style="display:flex;flex-direction:column;gap:14px;margin-top:14px">
+      <div>
+        <div class="field-label">여행 이름</div>
+        <input class="field-input" id="stName">
+      </div>
+      <div style="display:flex;gap:10px">
+        <div style="flex:1"><div class="field-label">도시</div><input class="field-input" id="stCity"></div>
+        <div style="flex:1"><div class="field-label">국가</div><input class="field-input" id="stCountry"></div>
+      </div>
+      <div style="display:flex;gap:10px">
+        <div style="flex:1"><div class="field-label">가는 날</div><input type="date" class="field-input" id="stStart"></div>
+        <div style="flex:1"><div class="field-label">오는 날</div><input type="date" class="field-input" id="stEnd"></div>
+      </div>
+      <div>
+        <div class="field-label">항공편 <span style="color:var(--text-disabled);font-weight:500">(선택 · 왕복)</span></div>
+        <div style="display:flex;flex-direction:column;gap:8px">
+          <div class="flight-block">
+            <div class="flabel"><span>↗</span>가는 편</div>
+            <div class="frow"><input type="date" id="stFlightOutDate"><input type="time" id="stFlightOutTime"></div>
+            <input class="note-input" id="stFlightOutNote" placeholder="항공사/편명 · 구간">
+          </div>
+          <div class="flight-block">
+            <div class="flabel"><span>↘</span>오는 편</div>
+            <div class="frow"><input type="date" id="stFlightInDate"><input type="time" id="stFlightInTime"></div>
+            <input class="note-input" id="stFlightInNote" placeholder="항공사/편명 · 구간">
+          </div>
+        </div>
+      </div>
+      <div>
+        <div class="field-label">숙소</div>
+        <div class="seg-tabs" id="stStayTabs">
+          <button type="button" class="seg-tab" data-mode="single">한 곳에서 계속</button>
+          <button type="button" class="seg-tab" data-mode="nightly">일자별 다른 숙소</button>
+          <button type="button" class="seg-tab" data-mode="none">아직 미정</button>
+        </div>
+        <div id="stStaySingle"><input class="field-input" id="stStaySingleInput" placeholder="숙소 이름 또는 지역"></div>
+        <div id="stStayNightly" style="display:none;flex-direction:column;gap:7px"></div>
+        <button type="button" class="ai-suggest-btn" id="stStayAiBtnNightly" style="display:none;margin-top:7px">✨ AI로 숙소 추천받기</button>
+        <div id="stStayNone" style="display:none;align-items:center;gap:14px;background:#fff;border:1px solid var(--border);border-radius:16px;padding:16px">
+          <div style="flex:1">
+            <div style="font-size:12.5px;font-weight:700">숙소를 아직 안 정했어요</div>
+            <div style="font-size:11.5px;color:var(--text-muted);margin-top:3px">AI 추천을 받거나 나중에 정해도 괜찮아요.</div>
+          </div>
+          <button type="button" class="ai-suggest-cta" id="stStayAiBtnNone">✨ AI로 숙소 추천받기</button>
+        </div>
+      </div>
+      <div>
+        <div class="field-label">여행 스타일</div>
+        <div class="style-box">${sliderRows}</div>
+      </div>
+      <div id="settingsError" class="error-banner" style="display:none;margin:0"></div>
+      <button class="btn btn-primary" id="settingsSaveBtn">저장</button>
+    </div>
+  `);
+
+  // ---- 초기값 채우기 ----
+  el("stName").value = t.name;
+  el("stCity").value = t.city || "";
+  el("stCountry").value = t.country || "";
+  el("stStart").value = t.start_date;
+  el("stEnd").value = t.end_date;
+  const fOut = t.flight_out || {}, fIn = t.flight_in || {};
+  el("stFlightOutDate").value = fOut.date || "";
+  el("stFlightOutTime").value = fOut.time || "";
+  el("stFlightOutNote").value = fOut.note || "";
+  el("stFlightInDate").value = fIn.date || "";
+  el("stFlightInTime").value = fIn.time || "";
+  el("stFlightInNote").value = fIn.note || "";
+
+  const styleVal = { rest: 40, food: 75, sight: 60, shop: 30, ...(t.style || {}) };
+  Object.keys(styleTags).forEach((key) => {
+    el(`stS_${key}`).value = styleVal[key];
+    el(`stSVal_${key}`).textContent = styleVal[key];
+    el(`stS_${key}`).addEventListener("input", () => { el(`stSVal_${key}`).textContent = el(`stS_${key}`).value; });
+  });
+
+  let stayMode = (t.accommodation && t.accommodation.mode) || "single";
+  const stayAiNights = new Set();
+  el("stStaySingleInput").value = (t.accommodation && t.accommodation.single) || "";
+
+  function setStayModeUI(mode) {
+    stayMode = mode;
+    document.querySelectorAll("#stStayTabs .seg-tab").forEach((b) => b.classList.toggle("active", b.dataset.mode === mode));
+    el("stStaySingle").style.display = mode === "single" ? "" : "none";
+    el("stStayNightly").style.display = mode === "nightly" ? "flex" : "none";
+    el("stStayAiBtnNightly").style.display = mode === "nightly" ? "" : "none";
+    el("stStayNone").style.display = mode === "none" ? "flex" : "none";
+    if (mode === "nightly") renderStNightlyRows();
+  }
+  document.querySelectorAll("#stStayTabs .seg-tab").forEach((b) => {
+    b.classList.toggle("active", b.dataset.mode === stayMode);
+    b.addEventListener("click", () => setStayModeUI(b.dataset.mode));
+  });
+
+  function renderStNightlyRows(suggestions = {}) {
+    const wrap = el("stStayNightly");
+    const existing = {};
+    wrap.querySelectorAll("input").forEach((inp) => { existing[inp.dataset.night] = inp.value; });
+    wrap.innerHTML = "";
+    const start = el("stStart").value, end = el("stEnd").value;
+    if (!start || !end || end < start) {
+      wrap.innerHTML = '<div style="font-size:11.5px;color:var(--text-muted)">날짜를 먼저 확인해주세요.</div>';
+      return;
+    }
+    const nights = Math.round((new Date(end) - new Date(start)) / 86400000);
+    const savedNightly = (t.accommodation && t.accommodation.nightly) || {};
+    for (let n = 1; n <= nights; n++) {
+      const d = new Date(start + "T00:00:00");
+      d.setDate(d.getDate() + (n - 1));
+      const dateLabel = `${d.getMonth() + 1}.${d.getDate()}`;
+      const dc = dayColor(n);
+      const isAi = stayAiNights.has(n);
+      const row = document.createElement("div");
+      row.className = "night-row";
+      row.innerHTML = `
+        <span class="nlabel"><span class="dot" style="background:${dc.base}"></span><b style="font-size:11.5px;color:var(--text-secondary)">${n}박</b><span style="font-size:10.5px;color:#A8A292">${dateLabel}</span></span>
+        <input data-night="${n}" placeholder="숙소 이름 또는 지역">
+        ${isAi ? '<span class="badge badge-ai">AI 추천</span>' : ""}
+      `;
+      const input = row.querySelector("input");
+      const existingVal = existing[n];
+      input.value = existingVal !== undefined && existingVal !== "" ? existingVal : (suggestions[n] || savedNightly[n] || "");
+      input.addEventListener("input", () => {
+        stayAiNights.delete(n);
+        row.querySelector(".badge-ai")?.remove();
+      });
+      wrap.appendChild(row);
+    }
+  }
+
+  setStayModeUI(stayMode);
+
+  async function suggestSt(btn) {
+    const city = el("stCity").value.trim();
+    const start = el("stStart").value, end = el("stEnd").value;
+    if (!city || !start || !end) {
+      el("settingsError").style.display = "";
+      el("settingsError").textContent = "숙소 추천을 받으려면 도시와 날짜를 먼저 입력해주세요.";
+      return;
+    }
+    const originalLabel = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "추천을 찾는 중...";
+    try {
+      const style = { rest: +el("stS_rest").value, food: +el("stS_food").value, sight: +el("stS_sight").value, shop: +el("stS_shop").value };
+      const { nightly } = await apiFetch("/api/accommodation/suggest", {
+        method: "POST",
+        body: JSON.stringify({ city, country: el("stCountry").value.trim(), start_date: start, end_date: end, style })
+      });
+      Object.keys(nightly).forEach((n) => stayAiNights.add(Number(n)));
+      setStayModeUI("nightly");
+      renderStNightlyRows(nightly);
+    } catch (err) {
+      el("settingsError").style.display = "";
+      el("settingsError").textContent = err.message;
+    } finally {
+      btn.disabled = false;
+      btn.textContent = originalLabel;
+    }
+  }
+  el("stStayAiBtnNightly").addEventListener("click", () => suggestSt(el("stStayAiBtnNightly")));
+  el("stStayAiBtnNone").addEventListener("click", () => suggestSt(el("stStayAiBtnNone")));
+
+  el("settingsSaveBtn").addEventListener("click", async () => {
+    const name = el("stName").value.trim();
+    const start = el("stStart").value, end = el("stEnd").value;
+    const errBox = el("settingsError");
+    if (!name || !start || !end) {
+      errBox.style.display = ""; errBox.textContent = "여행 이름과 날짜는 필수예요.";
+      return;
+    }
+    if (end < start) {
+      errBox.style.display = ""; errBox.textContent = "오는 날은 가는 날보다 늦어야 해요.";
+      return;
+    }
+
+    let accommodation = { mode: stayMode };
+    if (stayMode === "single") accommodation.single = el("stStaySingleInput").value.trim();
+    else if (stayMode === "nightly") {
+      accommodation.nightly = {};
+      el("stStayNightly").querySelectorAll("input").forEach((i) => { accommodation.nightly[i.dataset.night] = i.value.trim(); });
+    }
+    const flight_out = { date: el("stFlightOutDate").value, time: el("stFlightOutTime").value, note: el("stFlightOutNote").value.trim() };
+    const flight_in = { date: el("stFlightInDate").value, time: el("stFlightInTime").value, note: el("stFlightInNote").value.trim() };
+    const style = { rest: +el("stS_rest").value, food: +el("stS_food").value, sight: +el("stS_sight").value, shop: +el("stS_shop").value };
+
+    el("settingsSaveBtn").disabled = true;
+    try {
+      const { movedItemCount } = await apiFetch(`/api/trips/${TRIP_CODE}`, {
+        method: "PUT",
+        body: JSON.stringify({
+          name, city: el("stCity").value.trim(), country: el("stCountry").value.trim(),
+          start_date: start, end_date: end, flight_out, flight_in, accommodation, style
+        })
+      });
+      await refreshState();
+      A.activeDay = Math.min(A.activeDay, daysCount());
+      if (A.mapFilter > daysCount()) A.mapFilter = 0;
+      closeSheet();
+      renderHeader();
+      renderCurrentScreen();
+      if (movedItemCount > 0) showToast(`기간이 줄어들어 ${movedItemCount}개 일정이 마지막 날로 이동했어요`);
+    } catch (err) {
+      errBox.style.display = ""; errBox.textContent = err.message;
+      el("settingsSaveBtn").disabled = false;
+    }
+  });
+}
+
+function openAddSheet(dayIndex, { added = false } = {}) {
+  const catOptions = Object.entries(CATEGORIES)
+    .map(([key, c]) => `<option value="${key}">${c.emoji} ${c.label}</option>`)
+    .join("");
+  const dayOptions = Array.from({ length: daysCount() }, (_, i) => i + 1)
+    .map((d) => `<option value="${d}" ${d === dayIndex ? "selected" : ""}>Day ${d} · ${fmtDate(dayDate(d))}</option>`)
+    .join("");
+  const sheet = openSheet(`
+    <div class="sheet-grab"></div>
+    <div class="sheet-title">${added ? "지금 여기 추가" : "장소 추가"}</div>
+    <div class="sheet-desc">${added ? "즉흥 방문 기록으로 바로 체크인돼요" : "일정에 새 장소를 추가해요"}</div>
+    <div style="display:flex;flex-direction:column;gap:12px;margin-top:14px">
+      <div>
+        <div class="field-label">장소</div>
+        <input class="field-input" id="addPlaceInput" placeholder="장소명 검색">
+      </div>
+      <div style="display:flex;gap:10px">
+        <div style="flex:1">
+          <div class="field-label">일차</div>
+          <select class="field-input" id="addDaySelect">${dayOptions}</select>
+        </div>
+        <div style="flex:1">
+          <div class="field-label">카테고리</div>
+          <select class="field-input" id="addCatSelect">${catOptions}</select>
+        </div>
+      </div>
+      <div style="display:flex;gap:10px">
+        <div style="flex:1">
+          <div class="field-label">시작 시간</div>
+          <input type="time" class="field-input" id="addTimeInput">
+        </div>
+        <div style="flex:1">
+          <div class="field-label">체류 시간(분)</div>
+          <input type="number" min="0" step="10" class="field-input" id="addDurInput" placeholder="예: 90">
+        </div>
+      </div>
+      <div>
+        <div class="field-label">메모 <span style="color:var(--text-disabled);font-weight:500">(선택)</span></div>
+        <textarea class="field-input" id="addNotesInput" rows="2" style="resize:vertical"></textarea>
+      </div>
+      <div id="addSheetError" class="error-banner" style="display:none;margin:0"></div>
+      <button class="btn btn-primary" id="addSheetSubmit">${added ? "지금 체크인" : "추가하기"}</button>
+    </div>
+  `);
+
+  let picked = { name: "", address: "", lat: null, lng: null };
+  const input = el("addPlaceInput");
+  input.addEventListener("input", () => { picked.name = input.value; });
+
+  if (window.google && window.google.maps && google.maps.places) {
+    const ac = new google.maps.places.Autocomplete(input, { fields: ["name", "formatted_address", "geometry"] });
+    ac.addListener("place_changed", () => {
+      const place = ac.getPlace();
+      if (!place.geometry) return;
+      picked = {
+        name: place.name || input.value,
+        address: place.formatted_address || "",
+        lat: place.geometry.location.lat(),
+        lng: place.geometry.location.lng()
+      };
+      input.value = picked.name;
+    });
+  }
+
+  sheet.querySelector("#addSheetSubmit").addEventListener("click", async () => {
+    const day = +el("addDaySelect").value;
+    const name = (picked.name || input.value).trim();
+    if (!name) {
+      const errBox = el("addSheetError");
+      errBox.style.display = ""; errBox.textContent = "장소명을 입력해주세요.";
+      return;
+    }
+    const body = {
+      day_index: day,
+      day_date: dayDate(day),
+      category: el("addCatSelect").value,
+      place_name: name,
+      address: picked.address,
+      lat: picked.lat,
+      lng: picked.lng,
+      start_time: el("addTimeInput").value || null,
+      duration_minutes: el("addDurInput").value ? +el("addDurInput").value : null,
+      notes: el("addNotesInput").value.trim(),
+      is_added: added
+    };
+    try {
+      const { item } = await apiFetch(`/api/trips/${TRIP_CODE}/items`, { method: "POST", body: JSON.stringify(body) });
+      if (added) {
+        await apiFetch(`/api/trips/${TRIP_CODE}/items/${item.id}/status`, {
+          method: "PATCH",
+          body: JSON.stringify({ client_id: getClientId(), status: "visited" })
+        });
+      }
+      await refreshState();
+      closeSheet();
+      renderCurrentScreen();
+    } catch (err) {
+      const errBox = el("addSheetError");
+      errBox.style.display = ""; errBox.textContent = err.message;
+    }
+  });
+}
+
+function escapeHtml(str) {
+  const div = document.createElement("div");
+  div.textContent = str == null ? "" : String(str);
+  return div.innerHTML;
+}
+
+boot();
