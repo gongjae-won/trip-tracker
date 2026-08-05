@@ -73,6 +73,25 @@ function initials(name) {
   return (name || "?").trim().slice(0, 1);
 }
 
+// 장소 입력창에 Places 자동완성을 붙인다. 목록에서 실제로 골라야 위경도가 확정되고, 그냥 타이핑만
+// 하면 텍스트만 저장돼 지도 핀 없이 표시된다(index.js/trip.js 공용).
+function attachPlaceAutocomplete(input, onPick) {
+  if (!input || !(window.google && google.maps && google.maps.places)) return;
+  const ac = new google.maps.places.Autocomplete(input, { fields: ["name", "formatted_address", "geometry"] });
+  ac.addListener("place_changed", () => {
+    const place = ac.getPlace();
+    if (!place.geometry) return;
+    const geo = {
+      name: place.name || input.value,
+      address: place.formatted_address || "",
+      lat: place.geometry.location.lat(),
+      lng: place.geometry.location.lng()
+    };
+    input.value = geo.name;
+    onPick(geo);
+  });
+}
+
 function loadGoogleMaps() {
   if (window.__gmapsPromise) return window.__gmapsPromise;
   window.__gmapsPromise = new Promise((resolve, reject) => {

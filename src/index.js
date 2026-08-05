@@ -9,8 +9,24 @@ const state = {
   start: null,
   end: null,
   stayMode: "single",
-  stayAiNights: new Set()
+  stayAiNights: new Set(),
+  // 공항/숙소를 Places 자동완성으로 고르면 위경도가 여기 채워진다. 직접 타이핑만 하면 이름만 저장되고
+  // 위경도는 비어서(지도 핀 없이) 텍스트만 일정에 반영된다.
+  flightOutAirport: { name: "", address: "", lat: null, lng: null },
+  flightInAirport: { name: "", address: "", lat: null, lng: null },
+  staySingleGeo: { address: "", lat: null, lng: null },
+  nightlyGeo: {} // { [night]: {address, lat, lng} }
 };
+
+// 생성 화면은 제출 시점이 아니라 폼을 채우는 동안 자동완성이 바로 동작해야 하므로 미리 로드해둔다.
+loadGoogleMaps()
+  .then(() => {
+    attachPlaceAutocomplete(el("fFlightOutAirport"), (geo) => { state.flightOutAirport = geo; });
+    attachPlaceAutocomplete(el("fFlightInAirport"), (geo) => { state.flightInAirport = geo; });
+    attachPlaceAutocomplete(el("fStaySingle"), (geo) => { state.staySingleGeo = geo; });
+    if (state.stayMode === "nightly") renderNightlyRows();
+  })
+  .catch((err) => console.warn("[Google Maps 로드 실패]", err.message));
 
 const el = (id) => document.getElementById(id);
 
@@ -179,6 +195,13 @@ function renderNightlyRows(suggestions = {}) {
     const existingVal = existing[n];
     input.value = existingVal !== undefined && existingVal !== "" ? existingVal : (suggestions[n] || "");
     input.addEventListener("input", () => {
+      state.stayAiNights.delete(n);
+      delete state.nightlyGeo[n];
+      row.querySelector(".badge-ai")?.remove();
+      updateSummary();
+    });
+    attachPlaceAutocomplete(input, (geo) => {
+      state.nightlyGeo[n] = geo;
       state.stayAiNights.delete(n);
       row.querySelector(".badge-ai")?.remove();
       updateSummary();
@@ -379,14 +402,32 @@ el("createBtn").addEventListener("click", async () => {
   let accommodation = { mode: state.stayMode };
   if (state.stayMode === "single") {
     accommodation.single = el("fStaySingle").value.trim();
+    accommodation.single_address = state.staySingleGeo.address || "";
+    accommodation.single_lat = state.staySingleGeo.lat;
+    accommodation.single_lng = state.staySingleGeo.lng;
   } else if (state.stayMode === "nightly") {
     accommodation.nightly = {};
-    el("stayNightly").querySelectorAll("input").forEach((inp) => { accommodation.nightly[inp.dataset.night] = inp.value.trim(); });
+    accommodation.nightly_geo = {};
+    el("stayNightly").querySelectorAll("input").forEach((inp) => {
+      const n = inp.dataset.night;
+      accommodation.nightly[n] = inp.value.trim();
+      if (state.nightlyGeo[n]) accommodation.nightly_geo[n] = state.nightlyGeo[n];
+    });
   }
 
   const style = { rest: +el("sRest").value, food: +el("sFood").value, sight: +el("sSight").value, shop: +el("sShop").value };
-  const flightOut = { date: el("fFlightOutDate").value, time: el("fFlightOutTime").value, note: el("fFlightOutNote").value.trim() };
-  const flightIn = { date: el("fFlightInDate").value, time: el("fFlightInTime").value, note: el("fFlightInNote").value.trim() };
+  const flightOut = {
+    date: el("fFlightOutDate").value, time: el("fFlightOutTime").value, note: el("fFlightOutNote").value.trim(),
+    airport_name: state.flightOutAirport.name || el("fFlightOutAirport").value.trim(),
+    airport_address: state.flightOutAirport.address || "",
+    lat: state.flightOutAirport.lat, lng: state.flightOutAirport.lng
+  };
+  const flightIn = {
+    date: el("fFlightInDate").value, time: el("fFlightInTime").value, note: el("fFlightInNote").value.trim(),
+    airport_name: state.flightInAirport.name || el("fFlightInAirport").value.trim(),
+    airport_address: state.flightInAirport.address || "",
+    lat: state.flightInAirport.lat, lng: state.flightInAirport.lng
+  };
   const requestText = el("fRequestText").value.trim();
 
   el("createBtn").disabled = true;

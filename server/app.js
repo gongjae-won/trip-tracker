@@ -137,6 +137,90 @@ function nightsBetween(start, end) {
   return Math.round((new Date(end) - new Date(start)) / 86400000);
 }
 
+// trips.flight_out/flight_in/accommodation(jsonb)로부터 itinerary_items의 move/stay 항목을
+// 다시 만든다. 이 두 카테고리는 항상 "여행 설정"이 원본(source of truth)이므로, 설정이 바뀔 때마다
+// 기존 move/stay 항목을 지우고 최신 값으로 새로 채우는 방식(멱등)으로 동기화한다.
+// - 가는 편은 도착지 쪽(그 도시에 도착하는) 공항을 1일차 근처에, 오는 편은 출발 공항을 마지막 날에 배치한다.
+// - 숙소는 밤(night) n을 그 밤을 보내는 day_index(n)에 배치한다(n번째 밤 = n일차 끝 무렵). 마지막 날은
+//   체크아웃하고 떠나는 날이라 숙소가 없다(nights = days - 1).
+// - sort_order는 일반 항목(0, 1, 2...)과 절대 안 겹치도록 아주 작거나(가는 편) 아주 큰(숙소, 오는 편)
+//   고정값을 쓴다. 그래서 다른 항목을 추가/생성할 때는 move/stay를 기준값 계산에서 빼야 한다.
+async function syncFlightAndStayItems(trip) {
+  const { error: delErr } = await supabase
+    .from("itinerary_items")
+    .delete()
+    .eq("trip_id", trip.id)
+    .in("category", ["move", "stay"]);
+  if (delErr) throw delErr;
+
+  const dayCount = nightsBetween(trip.start_date, trip.end_date) + 1;
+  const nights = dayCount - 1;
+  const dayDateOf = (dayIndex) => {
+    const d = new Date(trip.start_date + "T00:00:00");
+    d.setDate(d.getDate() + (dayIndex - 1));
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  };
+  const dateToDayIndex = (dateStr) => {
+    if (!dateStr) return null;
+    if (dateStr < trip.start_date) return 1;
+    if (dateStr > trip.end_date) return dayCount;
+    return Math.round((new Date(dateStr) - new Date(trip.start_date)) / 86400000) + 1;
+  };
+
+  const rows = [];
+
+  const fo = trip.flight_out || {};
+  if (fo.date && (fo.airport_name || fo.note)) {
+    const day = dateToDayIndex(fo.date);
+    rows.push({
+      trip_id: trip.id, day_index: day, day_date: dayDateOf(day), category: "move",
+      place_name: fo.airport_name || fo.note, address: fo.airport_address || null,
+      lat: fo.lat ?? null, lng: fo.lng ?? null, start_time: fo.time || null,
+      duration_minutes: null, notes: fo.note || "", is_added: false, sort_order: -1000
+    });
+  }
+  const fi = trip.flight_in || {};
+  if (fi.date && (fi.airport_name || fi.note)) {
+    const day = dateToDayIndex(fi.date);
+    rows.push({
+      trip_id: trip.id, day_index: day, day_date: dayDateOf(day), category: "move",
+      place_name: fi.airport_name || fi.note, address: fi.airport_address || null,
+      lat: fi.lat ?? null, lng: fi.lng ?? null, start_time: fi.time || null,
+      duration_minutes: null, notes: fi.note || "", is_added: false, sort_order: 1000
+    });
+  }
+
+  const acc = trip.accommodation || {};
+  if (acc.mode === "single" && acc.single && acc.single.trim()) {
+    for (let n = 1; n <= nights; n++) {
+      rows.push({
+        trip_id: trip.id, day_index: n, day_date: dayDateOf(n), category: "stay",
+        place_name: acc.single.trim(), address: acc.single_address || null,
+        lat: acc.single_lat ?? null, lng: acc.single_lng ?? null,
+        start_time: null, duration_minutes: null, notes: "", is_added: false, sort_order: 500
+      });
+    }
+  } else if (acc.mode === "nightly" && acc.nightly) {
+    const geoByNight = acc.nightly_geo || {};
+    for (const [nStr, name] of Object.entries(acc.nightly)) {
+      const n = Number(nStr);
+      if (!name || !name.trim() || !(n >= 1 && n <= nights)) continue;
+      const g = geoByNight[nStr] || {};
+      rows.push({
+        trip_id: trip.id, day_index: n, day_date: dayDateOf(n), category: "stay",
+        place_name: name.trim(), address: g.address || null,
+        lat: g.lat ?? null, lng: g.lng ?? null,
+        start_time: null, duration_minutes: null, notes: "", is_added: false, sort_order: 500
+      });
+    }
+  }
+
+  if (rows.length) {
+    const { error } = await supabase.from("itinerary_items").insert(rows);
+    if (error) throw error;
+  }
+}
+
 const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || "*";
 
 const app = express();
@@ -294,15 +378,19 @@ app.post("/api/trips/:code/items/batch", async (req, res) => {
     const dayIndexes = [...new Set(items.map((i) => i.day_index))];
     const { data: existing, error: existErr } = await supabase
       .from("itinerary_items")
-      .select("day_index, sort_order")
+      .select("day_index, sort_order, category")
       .eq("trip_id", trip.id)
       .in("day_index", dayIndexes);
     if (existErr) throw existErr;
 
+    // move/stay(항공편/숙소)는 sort_order를 항상 맨 앞/맨 뒤 고정값으로 쓰므로, 일반 항목의
+    // "다음 순번" 계산에서는 빼야 항공편/숙소보다 뒤로 밀리지 않는다.
     const maxByDay = {};
-    (existing || []).forEach((r) => {
-      maxByDay[r.day_index] = Math.max(maxByDay[r.day_index] ?? -1, r.sort_order);
-    });
+    (existing || [])
+      .filter((r) => r.category !== "move" && r.category !== "stay")
+      .forEach((r) => {
+        maxByDay[r.day_index] = Math.max(maxByDay[r.day_index] ?? -1, r.sort_order);
+      });
 
     const rows = items.map((it) => {
       maxByDay[it.day_index] = (maxByDay[it.day_index] ?? -1) + 1;
@@ -365,6 +453,8 @@ app.post("/api/trips", async (req, res) => {
     }
     if (!trip) throw new Error("참여 코드 생성에 계속 실패했습니다. 다시 시도해주세요.");
 
+    await syncFlightAndStayItems(trip);
+
     const { data: participant, error: partErr } = await supabase
       .from("participants")
       .insert({ trip_id: trip.id, client_id: creator_client_id, name: creator_name, color: PALETTE[0] })
@@ -422,27 +512,33 @@ app.put("/api/trips/:code", async (req, res) => {
       .single();
     if (updErr) throw updErr;
 
+    // move/stay는 이 아래에서 flight_out/flight_in/accommodation을 기준으로 통째로 다시 만들기 때문에
+    // (syncFlightAndStayItems), 날짜 범위 축소로 밀려난 항목을 당겨오는 이 relocation은 그 외 항목만 다룬다.
     const newDayCount = nightsBetween(start_date, end_date) + 1;
     const { data: items, error: itemsErr } = await supabase
       .from("itinerary_items")
-      .select("id, day_index")
+      .select("id, day_index, category")
       .eq("trip_id", trip.id);
     if (itemsErr) throw itemsErr;
 
     let movedItemCount = 0;
     await Promise.all(
-      items.map((item) => {
-        const newDayIndex = Math.min(item.day_index, newDayCount);
-        if (newDayIndex !== item.day_index) movedItemCount++;
-        const d = new Date(start_date + "T00:00:00");
-        d.setDate(d.getDate() + (newDayIndex - 1));
-        const newDayDate = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-        return supabase
-          .from("itinerary_items")
-          .update({ day_index: newDayIndex, day_date: newDayDate })
-          .eq("id", item.id);
-      })
+      items
+        .filter((item) => item.category !== "move" && item.category !== "stay")
+        .map((item) => {
+          const newDayIndex = Math.min(item.day_index, newDayCount);
+          if (newDayIndex !== item.day_index) movedItemCount++;
+          const d = new Date(start_date + "T00:00:00");
+          d.setDate(d.getDate() + (newDayIndex - 1));
+          const newDayDate = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+          return supabase
+            .from("itinerary_items")
+            .update({ day_index: newDayIndex, day_date: newDayDate })
+            .eq("id", item.id);
+        })
     );
+
+    await syncFlightAndStayItems(updatedTrip);
 
     res.json({ trip: updatedTrip, movedItemCount });
   } catch (err) {
@@ -506,11 +602,13 @@ app.post("/api/trips/:code/items", async (req, res) => {
       return res.status(400).json({ error: "day_index, day_date, place_name은 필수입니다." });
     }
 
+    // move/stay(항공편/숙소)의 sort_order는 항상 맨 앞/맨 뒤 고정값이라 "다음 순번" 계산에서 제외한다.
     const { data: maxRow } = await supabase
       .from("itinerary_items")
       .select("sort_order")
       .eq("trip_id", trip.id)
       .eq("day_index", day_index)
+      .not("category", "in", "(move,stay)")
       .order("sort_order", { ascending: false })
       .limit(1)
       .maybeSingle();

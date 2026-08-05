@@ -688,11 +688,13 @@ function openSettingsSheet() {
           <div class="flight-block">
             <div class="flabel"><span>↗</span>가는 편</div>
             <div class="frow"><input type="date" id="stFlightOutDate"><input type="time" id="stFlightOutTime"></div>
+            <input class="note-input" id="stFlightOutAirport" placeholder="도착 공항 검색 (예: 제주국제공항)">
             <input class="note-input" id="stFlightOutNote" placeholder="항공사/편명 · 구간">
           </div>
           <div class="flight-block">
             <div class="flabel"><span>↘</span>오는 편</div>
             <div class="frow"><input type="date" id="stFlightInDate"><input type="time" id="stFlightInTime"></div>
+            <input class="note-input" id="stFlightInAirport" placeholder="출발 공항 검색 (예: 제주국제공항)">
             <input class="note-input" id="stFlightInNote" placeholder="항공사/편명 · 구간">
           </div>
         </div>
@@ -733,10 +735,17 @@ function openSettingsSheet() {
   const fOut = t.flight_out || {}, fIn = t.flight_in || {};
   el("stFlightOutDate").value = fOut.date || "";
   el("stFlightOutTime").value = fOut.time || "";
+  el("stFlightOutAirport").value = fOut.airport_name || "";
   el("stFlightOutNote").value = fOut.note || "";
   el("stFlightInDate").value = fIn.date || "";
   el("stFlightInTime").value = fIn.time || "";
+  el("stFlightInAirport").value = fIn.airport_name || "";
   el("stFlightInNote").value = fIn.note || "";
+
+  let flightOutAirportGeo = { name: fOut.airport_name || "", address: fOut.airport_address || "", lat: fOut.lat ?? null, lng: fOut.lng ?? null };
+  let flightInAirportGeo = { name: fIn.airport_name || "", address: fIn.airport_address || "", lat: fIn.lat ?? null, lng: fIn.lng ?? null };
+  attachPlaceAutocomplete(el("stFlightOutAirport"), (geo) => { flightOutAirportGeo = geo; });
+  attachPlaceAutocomplete(el("stFlightInAirport"), (geo) => { flightInAirportGeo = geo; });
 
   const styleVal = { rest: 40, food: 75, sight: 60, shop: 30, ...(t.style || {}) };
   Object.keys(styleTags).forEach((key) => {
@@ -747,7 +756,11 @@ function openSettingsSheet() {
 
   let stayMode = (t.accommodation && t.accommodation.mode) || "single";
   const stayAiNights = new Set();
-  el("stStaySingleInput").value = (t.accommodation && t.accommodation.single) || "";
+  const acc = t.accommodation || {};
+  el("stStaySingleInput").value = acc.single || "";
+  let staySingleGeo = { address: acc.single_address || "", lat: acc.single_lat ?? null, lng: acc.single_lng ?? null };
+  const nightlyGeo = { ...(acc.nightly_geo || {}) };
+  attachPlaceAutocomplete(el("stStaySingleInput"), (geo) => { staySingleGeo = geo; });
 
   function setStayModeUI(mode) {
     stayMode = mode;
@@ -792,6 +805,12 @@ function openSettingsSheet() {
       const existingVal = existing[n];
       input.value = existingVal !== undefined && existingVal !== "" ? existingVal : (suggestions[n] || savedNightly[n] || "");
       input.addEventListener("input", () => {
+        stayAiNights.delete(n);
+        delete nightlyGeo[n];
+        row.querySelector(".badge-ai")?.remove();
+      });
+      attachPlaceAutocomplete(input, (geo) => {
+        nightlyGeo[n] = geo;
         stayAiNights.delete(n);
         row.querySelector(".badge-ai")?.remove();
       });
@@ -846,13 +865,32 @@ function openSettingsSheet() {
     }
 
     let accommodation = { mode: stayMode };
-    if (stayMode === "single") accommodation.single = el("stStaySingleInput").value.trim();
-    else if (stayMode === "nightly") {
+    if (stayMode === "single") {
+      accommodation.single = el("stStaySingleInput").value.trim();
+      accommodation.single_address = staySingleGeo.address || "";
+      accommodation.single_lat = staySingleGeo.lat;
+      accommodation.single_lng = staySingleGeo.lng;
+    } else if (stayMode === "nightly") {
       accommodation.nightly = {};
-      el("stStayNightly").querySelectorAll("input").forEach((i) => { accommodation.nightly[i.dataset.night] = i.value.trim(); });
+      accommodation.nightly_geo = {};
+      el("stStayNightly").querySelectorAll("input").forEach((i) => {
+        const n = i.dataset.night;
+        accommodation.nightly[n] = i.value.trim();
+        if (nightlyGeo[n]) accommodation.nightly_geo[n] = nightlyGeo[n];
+      });
     }
-    const flight_out = { date: el("stFlightOutDate").value, time: el("stFlightOutTime").value, note: el("stFlightOutNote").value.trim() };
-    const flight_in = { date: el("stFlightInDate").value, time: el("stFlightInTime").value, note: el("stFlightInNote").value.trim() };
+    const flight_out = {
+      date: el("stFlightOutDate").value, time: el("stFlightOutTime").value, note: el("stFlightOutNote").value.trim(),
+      airport_name: flightOutAirportGeo.name || el("stFlightOutAirport").value.trim(),
+      airport_address: flightOutAirportGeo.address || "",
+      lat: flightOutAirportGeo.lat, lng: flightOutAirportGeo.lng
+    };
+    const flight_in = {
+      date: el("stFlightInDate").value, time: el("stFlightInTime").value, note: el("stFlightInNote").value.trim(),
+      airport_name: flightInAirportGeo.name || el("stFlightInAirport").value.trim(),
+      airport_address: flightInAirportGeo.address || "",
+      lat: flightInAirportGeo.lat, lng: flightInAirportGeo.lng
+    };
     const style = { rest: +el("stS_rest").value, food: +el("stS_food").value, sight: +el("stS_sight").value, shop: +el("stS_shop").value };
 
     el("settingsSaveBtn").disabled = true;
@@ -879,7 +917,21 @@ function openSettingsSheet() {
 }
 
 // 일정 카드의 "⋯" 버튼 → 수정/삭제를 고르는 작은 액션시트
+// 항공편/숙소(move/stay)는 여행 설정에서 자동으로 채워 넣는 항목이라(설정 저장할 때마다 다시
+// 만들어짐) 여기서 개별 수정/삭제를 허용하면 다음 설정 저장 때 되살아나 혼란스럽다. 대신 설정으로 보낸다.
 function openItemActionSheet(item) {
+  if (item.category === "move" || item.category === "stay") {
+    const sheet = openSheet(`
+      <div class="sheet-grab"></div>
+      <div class="sheet-title">${escapeHtml(item.place_name)}</div>
+      <div class="sheet-desc">항공편/숙소는 여행 설정에서 관리돼요. 설정을 바꾸면 이 항목도 자동으로 업데이트돼요.</div>
+      <div style="display:flex;flex-direction:column;gap:10px;margin-top:14px">
+        <button type="button" class="btn btn-outline" id="itemActionOpenSettings" style="padding:14px;font-size:13px">⚙ 여행 설정 열기</button>
+      </div>
+    `);
+    sheet.querySelector("#itemActionOpenSettings").addEventListener("click", () => { closeSheet(); openSettingsSheet(); });
+    return;
+  }
   const sheet = openSheet(`
     <div class="sheet-grab"></div>
     <div class="sheet-title">${escapeHtml(item.place_name)}</div>
@@ -908,7 +960,9 @@ async function confirmDeleteItem(item) {
 // 장소 추가/수정 시트 (두 모드가 폼 구조를 그대로 공유한다)
 function openPlaceFormSheet({ mode, dayIndex, item, added = false }) {
   const isEdit = mode === "edit";
+  // stay/move(숙소/항공편)는 여행 설정에서 자동으로 관리되는 항목이라 여기서 수동으로 고를 수 없게 뺀다.
   const catOptions = Object.entries(CATEGORIES)
+    .filter(([key]) => key !== "stay" && key !== "move")
     .map(([key, c]) => `<option value="${key}" ${isEdit && item.category === key ? "selected" : ""}>${c.emoji} ${c.label}</option>`)
     .join("");
   const selectedDay = isEdit ? item.day_index : dayIndex;
