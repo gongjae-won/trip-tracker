@@ -622,13 +622,28 @@ function openInviteSheet() {
   openSheet(`
     <div class="sheet-grab"></div>
     <div class="sheet-title">동행자 초대</div>
-    <div class="sheet-desc">링크를 받은 사람은 이름만 입력하면 함께 볼 수 있어요</div>
+    <div class="sheet-desc">링크를 받은 사람은 이름만 입력하면 함께 볼 수 있어요. 링크 대신 참여 코드를 직접 알려줘도 돼요("코드로 참여하기"에 입력).</div>
+    <div class="field-label" style="margin-top:14px">참여 코드</div>
+    <div class="invite-link-box">
+      <span style="font-weight:800;font-size:16px;letter-spacing:3px">${escapeHtml(TRIP_CODE)}</span>
+      <button class="btn btn-dark" id="copyCodeBtn">복사</button>
+    </div>
+    <div class="field-label" style="margin-top:12px">초대 링크</div>
     <div class="invite-link-box">
       <span>${escapeHtml(link)}</span>
       <button class="btn btn-dark" id="copyLinkBtn">복사</button>
     </div>
     <div style="display:flex;flex-direction:column;gap:10px;margin-top:16px">${rows}</div>
   `);
+  el("copyCodeBtn").addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(TRIP_CODE);
+      el("copyCodeBtn").textContent = "복사됨 ✓";
+      setTimeout(() => { const b = el("copyCodeBtn"); if (b) b.textContent = "복사"; }, 1800);
+    } catch (_) {
+      alert(TRIP_CODE);
+    }
+  });
   el("copyLinkBtn").addEventListener("click", async () => {
     try {
       await navigator.clipboard.writeText(link);
