@@ -289,7 +289,7 @@ async function drawRoute(items, color, opts = {}) {
 // ---------------- 일정 편집 화면 ----------------
 function bindEditScreen() {
   el("goMapFullBtn").addEventListener("click", () => showScreen("map"));
-  el("addItemBtn").addEventListener("click", () => openAddSheet(A.activeDay));
+  el("addItemBtn").addEventListener("click", () => openPlaceFormSheet({ mode: "add", dayIndex: A.activeDay }));
 }
 // #appBody 체인이 min-height(정해지지 않은 높이)로 늘어나는 flex 레이아웃이라, 자손에 height:%를
 // 그대로 주면 브라우저가 0으로 계산해버린다(CSS 퍼센트 하이트 스펙 특성). 그래서 px로 직접 계산한다.
@@ -380,7 +380,12 @@ function renderItemCard(item, orderNum) {
       <div class="meta">${metaParts.join(" · ") || "시간 미정"}</div>
     </div>
     <div class="num" style="border-color:${dc.base};color:${dc.base}">${orderNum}</div>
+    <button type="button" class="item-more-btn" aria-label="일정 더보기">⋯</button>
   `;
+  card.querySelector(".item-more-btn").addEventListener("click", (e) => {
+    e.stopPropagation();
+    openItemActionSheet(item);
+  });
   card.addEventListener("dragstart", () => card.classList.add("dragging"));
   card.addEventListener("dragend", async () => {
     card.classList.remove("dragging");
@@ -506,7 +511,7 @@ function renderTodayScreen() {
   }
   items.forEach((item) => wrap.appendChild(renderTimelineCard(item, dc, item.id === nextId)));
 
-  el("addNowBtn").onclick = () => openAddSheet(dayIndex, { added: true });
+  el("addNowBtn").onclick = () => openPlaceFormSheet({ mode: "add", dayIndex, added: true });
 }
 
 function renderTimelineCard(item, dc, isNext) {
@@ -590,6 +595,15 @@ function openSheet(html, { dismissable = true } = {}) {
   const sheet = document.createElement("div");
   sheet.className = "sheet pop-in";
   sheet.innerHTML = html;
+  if (dismissable) {
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "sheet-close";
+    closeBtn.setAttribute("aria-label", "닫기");
+    closeBtn.textContent = "✕";
+    closeBtn.addEventListener("click", closeSheet);
+    sheet.appendChild(closeBtn);
+  }
   root.appendChild(sheet);
   return sheet;
 }
@@ -864,53 +878,89 @@ function openSettingsSheet() {
   });
 }
 
-function openAddSheet(dayIndex, { added = false } = {}) {
-  const catOptions = Object.entries(CATEGORIES)
-    .map(([key, c]) => `<option value="${key}">${c.emoji} ${c.label}</option>`)
-    .join("");
-  const dayOptions = Array.from({ length: daysCount() }, (_, i) => i + 1)
-    .map((d) => `<option value="${d}" ${d === dayIndex ? "selected" : ""}>Day ${d} · ${fmtDate(dayDate(d))}</option>`)
-    .join("");
+// 일정 카드의 "⋯" 버튼 → 수정/삭제를 고르는 작은 액션시트
+function openItemActionSheet(item) {
   const sheet = openSheet(`
     <div class="sheet-grab"></div>
-    <div class="sheet-title">${added ? "지금 여기 추가" : "장소 추가"}</div>
-    <div class="sheet-desc">${added ? "즉흥 방문 기록으로 바로 체크인돼요" : "일정에 새 장소를 추가해요"}</div>
+    <div class="sheet-title">${escapeHtml(item.place_name)}</div>
+    <div class="sheet-desc">이 일정을 수정하거나 삭제할 수 있어요.</div>
+    <div style="display:flex;flex-direction:column;gap:10px;margin-top:14px">
+      <button type="button" class="btn btn-outline" id="itemActionEdit" style="padding:14px;font-size:13px">✎ 수정하기</button>
+      <button type="button" class="btn btn-outline" id="itemActionDelete" style="padding:14px;font-size:13px;color:var(--diff-del-badge-fg);border-color:var(--diff-del-border)">🗑 삭제하기</button>
+    </div>
+  `);
+  sheet.querySelector("#itemActionEdit").addEventListener("click", () => openPlaceFormSheet({ mode: "edit", item }));
+  sheet.querySelector("#itemActionDelete").addEventListener("click", () => confirmDeleteItem(item));
+}
+
+async function confirmDeleteItem(item) {
+  if (!confirm(`"${item.place_name}" 일정을 삭제할까요?`)) return;
+  try {
+    await apiFetch(`/api/trips/${TRIP_CODE}/items/${item.id}`, { method: "DELETE" });
+    await refreshState();
+    closeSheet();
+    renderCurrentScreen();
+  } catch (err) {
+    alert(err.message);
+  }
+}
+
+// 장소 추가/수정 시트 (두 모드가 폼 구조를 그대로 공유한다)
+function openPlaceFormSheet({ mode, dayIndex, item, added = false }) {
+  const isEdit = mode === "edit";
+  const catOptions = Object.entries(CATEGORIES)
+    .map(([key, c]) => `<option value="${key}" ${isEdit && item.category === key ? "selected" : ""}>${c.emoji} ${c.label}</option>`)
+    .join("");
+  const selectedDay = isEdit ? item.day_index : dayIndex;
+  const dayOptions = Array.from({ length: daysCount() }, (_, i) => i + 1)
+    .map((d) => `<option value="${d}" ${d === selectedDay ? "selected" : ""}>Day ${d} · ${fmtDate(dayDate(d))}</option>`)
+    .join("");
+  const title = isEdit ? "일정 수정" : (added ? "지금 여기 추가" : "장소 추가");
+  const desc = isEdit ? "장소 정보를 수정해요." : (added ? "즉흥 방문 기록으로 바로 체크인돼요" : "일정에 새 장소를 추가해요");
+  const submitLabel = isEdit ? "저장하기" : (added ? "지금 체크인" : "추가하기");
+
+  const sheet = openSheet(`
+    <div class="sheet-grab"></div>
+    <div class="sheet-title">${title}</div>
+    <div class="sheet-desc">${desc}</div>
     <div style="display:flex;flex-direction:column;gap:12px;margin-top:14px">
       <div>
         <div class="field-label">장소</div>
-        <input class="field-input" id="addPlaceInput" placeholder="장소명 검색">
+        <input class="field-input" id="placePlaceInput" placeholder="장소명 검색" value="${isEdit ? escapeHtml(item.place_name) : ""}">
       </div>
       <div style="display:flex;gap:10px">
         <div style="flex:1">
           <div class="field-label">일차</div>
-          <select class="field-input" id="addDaySelect">${dayOptions}</select>
+          <select class="field-input" id="placeDaySelect">${dayOptions}</select>
         </div>
         <div style="flex:1">
           <div class="field-label">카테고리</div>
-          <select class="field-input" id="addCatSelect">${catOptions}</select>
+          <select class="field-input" id="placeCatSelect">${catOptions}</select>
         </div>
       </div>
       <div style="display:flex;gap:10px">
         <div style="flex:1">
           <div class="field-label">시작 시간</div>
-          <input type="time" class="field-input" id="addTimeInput">
+          <input type="time" class="field-input" id="placeTimeInput" value="${isEdit ? fmtTime(item.start_time) : ""}">
         </div>
         <div style="flex:1">
           <div class="field-label">체류 시간(분)</div>
-          <input type="number" min="0" step="10" class="field-input" id="addDurInput" placeholder="예: 90">
+          <input type="number" min="0" step="10" class="field-input" id="placeDurInput" placeholder="예: 90" value="${isEdit && item.duration_minutes ? item.duration_minutes : ""}">
         </div>
       </div>
       <div>
         <div class="field-label">메모 <span style="color:var(--text-disabled);font-weight:500">(선택)</span></div>
-        <textarea class="field-input" id="addNotesInput" rows="2" style="resize:vertical"></textarea>
+        <textarea class="field-input" id="placeNotesInput" rows="2" style="resize:vertical">${isEdit ? escapeHtml(item.notes || "") : ""}</textarea>
       </div>
-      <div id="addSheetError" class="error-banner" style="display:none;margin:0"></div>
-      <button class="btn btn-primary" id="addSheetSubmit">${added ? "지금 체크인" : "추가하기"}</button>
+      <div id="placeSheetError" class="error-banner" style="display:none;margin:0"></div>
+      <button class="btn btn-primary" id="placeSheetSubmit">${submitLabel}</button>
     </div>
   `);
 
-  let picked = { name: "", address: "", lat: null, lng: null };
-  const input = el("addPlaceInput");
+  let picked = isEdit
+    ? { name: item.place_name, address: item.address || "", lat: item.lat, lng: item.lng }
+    : { name: "", address: "", lat: null, lng: null };
+  const input = el("placePlaceInput");
   input.addEventListener("input", () => { picked.name = input.value; });
 
   if (window.google && window.google.maps && google.maps.places) {
@@ -928,40 +978,44 @@ function openAddSheet(dayIndex, { added = false } = {}) {
     });
   }
 
-  sheet.querySelector("#addSheetSubmit").addEventListener("click", async () => {
-    const day = +el("addDaySelect").value;
+  sheet.querySelector("#placeSheetSubmit").addEventListener("click", async () => {
+    const day = +el("placeDaySelect").value;
     const name = (picked.name || input.value).trim();
     if (!name) {
-      const errBox = el("addSheetError");
+      const errBox = el("placeSheetError");
       errBox.style.display = ""; errBox.textContent = "장소명을 입력해주세요.";
       return;
     }
     const body = {
       day_index: day,
       day_date: dayDate(day),
-      category: el("addCatSelect").value,
+      category: el("placeCatSelect").value,
       place_name: name,
       address: picked.address,
       lat: picked.lat,
       lng: picked.lng,
-      start_time: el("addTimeInput").value || null,
-      duration_minutes: el("addDurInput").value ? +el("addDurInput").value : null,
-      notes: el("addNotesInput").value.trim(),
-      is_added: added
+      start_time: el("placeTimeInput").value || null,
+      duration_minutes: el("placeDurInput").value ? +el("placeDurInput").value : null,
+      notes: el("placeNotesInput").value.trim()
     };
     try {
-      const { item } = await apiFetch(`/api/trips/${TRIP_CODE}/items`, { method: "POST", body: JSON.stringify(body) });
-      if (added) {
-        await apiFetch(`/api/trips/${TRIP_CODE}/items/${item.id}/status`, {
-          method: "PATCH",
-          body: JSON.stringify({ client_id: getClientId(), status: "visited" })
-        });
+      if (isEdit) {
+        await apiFetch(`/api/trips/${TRIP_CODE}/items/${item.id}`, { method: "PUT", body: JSON.stringify(body) });
+      } else {
+        body.is_added = added;
+        const { item: newItem } = await apiFetch(`/api/trips/${TRIP_CODE}/items`, { method: "POST", body: JSON.stringify(body) });
+        if (added) {
+          await apiFetch(`/api/trips/${TRIP_CODE}/items/${newItem.id}/status`, {
+            method: "PATCH",
+            body: JSON.stringify({ client_id: getClientId(), status: "visited" })
+          });
+        }
       }
       await refreshState();
       closeSheet();
       renderCurrentScreen();
     } catch (err) {
-      const errBox = el("addSheetError");
+      const errBox = el("placeSheetError");
       errBox.style.display = ""; errBox.textContent = err.message;
     }
   });

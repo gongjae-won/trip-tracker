@@ -181,6 +181,8 @@ a:hover { color: #2F5FB8; text-decoration: underline; }
 .item-card .pname { font-weight: 700; font-size: 13.5px; }
 .item-card .meta { font-size: 11px; color: var(--text-muted); margin-top: 2px; }
 .item-card .num { width: 22px; height: 22px; border-radius: 50%; background: #fff; display: flex; align-items: center; justify-content: center; font-size: 10.5px; font-weight: 800; flex-shrink: 0; border: 2px solid; }
+.item-card .item-more-btn { border: none; background: var(--surface-soft-2); color: var(--text-muted); width: 24px; height: 24px; border-radius: 50%; cursor: pointer; font-size: 13px; line-height: 1; flex-shrink: 0; display: flex; align-items: center; justify-content: center; }
+.item-card .item-more-btn:hover { background: var(--border); color: var(--text-secondary); }
 .badge { font-size: 9.5px; font-weight: 800; padding: 2.5px 6px; border-radius: var(--radius-badge); }
 .badge-user { background: var(--badge-user-bg); color: var(--badge-user-fg); }
 .badge-added { background: var(--badge-added-bg); color: var(--badge-added-fg); }
@@ -223,6 +225,8 @@ a:hover { color: #2F5FB8; text-decoration: underline; }
 
 .sheet-overlay { position: fixed; inset: 0; background: rgba(30,28,22,.4); z-index: 20; }
 .sheet { position: fixed; left: 50%; transform: translateX(-50%); bottom: 0; z-index: 21; background: #fff; border-radius: var(--radius-sheet); padding: 18px 18px 26px; width: 100%; max-width: 480px; max-height: 85vh; overflow-y: auto; }
+.sheet-close { position: absolute; top: 14px; right: 14px; border: none; background: var(--surface-soft-2); color: var(--text-muted); width: 26px; height: 26px; border-radius: 50%; cursor: pointer; font-size: 11px; }
+.sheet-close:hover { background: var(--border); color: var(--text-secondary); }
 .sheet-grab { width: 38px; height: 5px; border-radius: var(--radius-pill); background: var(--border); margin: 0 auto 14px; }
 .sheet-title { font-weight: 800; font-size: 16px; }
 .sheet-desc { font-size: 11.5px; color: var(--text-muted); margin-top: 3px; }
