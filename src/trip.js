@@ -142,14 +142,38 @@ function enterApp() {
   startPolling();
 }
 
-// 도시 좌표를 지오코딩해 여행 기간 일자별 날씨를 불러온다(예보 범위 밖이면 조용히 생략).
+// 일자별 날씨를 불러온다. 정확도를 위해 '그 날 일정의 실제 좌표'(공항/숙소/장소)를 우선 사용하고,
+// 좌표가 없는 날은 트립의 첫 좌표 → 도시명 지오코딩 순으로 대체한다. (도시명만 지오코딩하면 '제주도'
+// 같은 넓은 지명이 엉뚱한 지점으로 잡혀 예보가 크게 틀리는 문제가 있었다.)
 async function loadWeather() {
   try {
     const t = A.tripState.trip;
-    if (!t.city) return;
-    const center = await geocodeCity(`${t.city} ${t.country || ""}`);
-    if (!center) return;
-    A.weatherByDate = await fetchWeatherRange(center.lat, center.lng, t.start_date, t.end_date);
+    const days = daysCount();
+
+    // 트립 대표 좌표(대체용): 좌표 있는 첫 항목 → 없으면 도시 지오코딩.
+    let fallback = null;
+    const firstWithCoord = A.tripState.items.find((i) => i.lat != null && i.lng != null);
+    if (firstWithCoord) fallback = { lat: firstWithCoord.lat, lng: firstWithCoord.lng };
+    else if (t.city) fallback = await geocodeCity(`${t.city} ${t.country || ""}`);
+    if (!fallback) return;
+
+    // 날짜별 대표 좌표 결정 후, 같은 좌표끼리 묶어 호출 수를 최소화.
+    const groups = {}; // "lat,lng" -> { lat, lng, dates:[] }
+    for (let d = 1; d <= days; d++) {
+      const date = dayDate(d);
+      const dayItem = A.tripState.items.find((i) => i.day_index === d && i.lat != null && i.lng != null);
+      const coord = dayItem ? { lat: dayItem.lat, lng: dayItem.lng } : fallback;
+      const key = `${coord.lat.toFixed(2)},${coord.lng.toFixed(2)}`;
+      (groups[key] = groups[key] || { lat: coord.lat, lng: coord.lng, dates: [] }).dates.push(date);
+    }
+
+    const result = {};
+    for (const g of Object.values(groups)) {
+      const dates = g.dates.sort();
+      const w = await fetchWeatherRange(g.lat, g.lng, dates[0], dates[dates.length - 1]);
+      dates.forEach((date) => { if (w[date]) result[date] = w[date]; });
+    }
+    A.weatherByDate = result;
     renderCurrentScreen();
   } catch (_) { /* 날씨는 부가 기능이라 실패해도 무시 */ }
 }
