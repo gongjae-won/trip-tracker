@@ -1,5 +1,10 @@
 // index.html / trip.html 공통 유틸. near good food처럼 빌드 없는 정적 JS라 <script> 순서로 의존한다.
 
+// PWA 서비스 워커 등록(홈 화면 설치 + 오프라인 열람). 실패해도 앱 동작엔 영향 없음.
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", () => navigator.serviceWorker.register("sw.js").catch(() => {}));
+}
+
 const DAY_PALETTE = [
   { base: "#6C9BE8", tint: "#E4EDFB" },
   { base: "#F0857A", tint: "#FDE9E6" },
@@ -162,6 +167,46 @@ function textSearchPlace(query, cityCenter) {
       }
     });
   });
+}
+
+// ---- 날씨 (Open-Meteo, 무료/키 불필요) ----
+function weatherEmoji(code) {
+  if (code == null) return "";
+  if (code === 0) return "☀️";
+  if (code <= 2) return "🌤";
+  if (code === 3) return "☁️";
+  if (code === 45 || code === 48) return "🌫";
+  if (code >= 51 && code <= 57) return "🌦";
+  if (code >= 61 && code <= 67) return "🌧";
+  if (code >= 71 && code <= 77) return "❄️";
+  if (code >= 80 && code <= 82) return "🌧";
+  if (code >= 85 && code <= 86) return "❄️";
+  if (code >= 95) return "⛈";
+  return "☁️";
+}
+// start~end(YYYY-MM-DD) 사이 일자별 날씨를 { date: {code, tmax, tmin} }로 반환. 실패/예보없음이면 {}.
+async function fetchWeatherRange(lat, lng, start, end) {
+  if (lat == null || lng == null) return {};
+  try {
+    const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lng}` +
+      `&daily=weather_code,temperature_2m_max,temperature_2m_min&timezone=auto&start_date=${start}&end_date=${end}`;
+    const res = await fetch(url);
+    if (!res.ok) return {};
+    const data = await res.json();
+    const d = data.daily;
+    if (!d || !d.time) return {};
+    const out = {};
+    d.time.forEach((date, i) => {
+      out[date] = { code: d.weather_code[i], tmax: d.temperature_2m_max[i], tmin: d.temperature_2m_min[i] };
+    });
+    return out;
+  } catch (_) {
+    return {};
+  }
+}
+function weatherLabel(w) {
+  if (!w || w.code == null) return "";
+  return `${weatherEmoji(w.code)} ${Math.round(w.tmax)}°/${Math.round(w.tmin)}°`;
 }
 
 function loadGoogleMaps() {

@@ -1,5 +1,6 @@
 const qs = new URLSearchParams(window.location.search);
 const TRIP_CODE = (qs.get("code") || "").toUpperCase();
+const READ_ONLY = qs.get("ro") === "1"; // 읽기 전용 공유 보기(참여/편집 없이 열람만)
 
 const A = {
   screen: "edit",
@@ -10,7 +11,8 @@ const A = {
   map: null,
   mapMarkers: [],
   mapRenderers: [],
-  selectedItemId: null
+  selectedItemId: null,
+  weatherByDate: null // { 'YYYY-MM-DD': {code,tmax,tmin} }
 };
 
 const el = (id) => document.getElementById(id);
@@ -72,7 +74,7 @@ async function boot() {
     return;
   }
   A.activeDay = currentDayIndex();
-  if (!myParticipant()) {
+  if (!myParticipant() && !READ_ONLY) {
     showJoinGate();
     return;
   }
@@ -116,6 +118,16 @@ function showJoinGate() {
 function enterApp() {
   el("loadingState").style.display = "none";
   el("appBody").style.display = "flex";
+  if (READ_ONLY) {
+    el("appShell").classList.add("ro");
+    if (!el("roBanner")) {
+      const b = document.createElement("div");
+      b.id = "roBanner";
+      b.className = "ro-banner";
+      b.textContent = "👀 읽기 전용 보기 — 편집하려면 초대 링크로 참여하세요";
+      el("appBody").insertBefore(b, el("appBody").firstChild);
+    }
+  }
   renderHeader();
   bindTabBar();
   bindEditScreen();
@@ -123,14 +135,72 @@ function enterApp() {
   el("inviteBtn").addEventListener("click", openInviteSheet);
   el("settingsBtn").addEventListener("click", openSettingsSheet);
   showScreen("edit");
-  loadGoogleMaps().then(() => { renderCurrentScreen(); }).catch((err) => {
+  loadGoogleMaps().then(() => { renderCurrentScreen(); loadWeather(); }).catch((err) => {
     console.error(err);
     renderCurrentScreen();
   });
+  startPolling();
+}
+
+// 도시 좌표를 지오코딩해 여행 기간 일자별 날씨를 불러온다(예보 범위 밖이면 조용히 생략).
+async function loadWeather() {
+  try {
+    const t = A.tripState.trip;
+    if (!t.city) return;
+    const center = await geocodeCity(`${t.city} ${t.country || ""}`);
+    if (!center) return;
+    A.weatherByDate = await fetchWeatherRange(center.lat, center.lng, t.start_date, t.end_date);
+    renderCurrentScreen();
+  } catch (_) { /* 날씨는 부가 기능이라 실패해도 무시 */ }
 }
 
 async function refreshState() {
   A.tripState = await apiFetch(`/api/trips/${TRIP_CODE}`);
+  _lastSig = stateSignature(A.tripState);
+}
+
+// ---------------- 실시간 동기화(스마트 폴링) ----------------
+// 동행자가 편집하면 새로고침 없이 반영되도록 화면이 떠 있을 때 주기적으로 최신 상태를 받아온다.
+// 편집 중(시트 열림/드래그)이거나 변경이 없으면 화면을 건드리지 않는다.
+let _pollTimer = null;
+let _lastSig = "";
+function stateSignature(s) {
+  if (!s) return "";
+  try {
+    return JSON.stringify({
+      t: s.trip,
+      p: (s.participants || []).map((x) => [x.id, x.name, x.color]),
+      i: (s.items || []).map((x) => [x.id, x.day_index, x.sort_order, x.place_name, x.category, x.start_time, x.duration_minutes, x.notes, x.status, x.rating, (x.checkins || []).length]),
+      e: (s.expenses || []).map((x) => [x.id, x.title, x.amount, x.category, x.spent_on])
+    });
+  } catch (_) { return ""; }
+}
+function startPolling() {
+  stopPolling();
+  _lastSig = stateSignature(A.tripState);
+  _pollTimer = setInterval(pollOnce, 5000);
+  document.addEventListener("visibilitychange", onVisibility);
+}
+function stopPolling() {
+  if (_pollTimer) { clearInterval(_pollTimer); _pollTimer = null; }
+}
+function onVisibility() {
+  if (!document.hidden) pollOnce(); // 앱으로 돌아오면 즉시 한 번 동기화
+}
+async function pollOnce() {
+  if (document.hidden) return;
+  if (el("sheetRoot").innerHTML.trim() !== "") return;      // 시트(폼)가 열려 있으면 건드리지 않음
+  if (document.querySelector(".item-card.dragging")) return; // 드래그 중이면 건드리지 않음
+  try {
+    const fresh = await apiFetch(`/api/trips/${TRIP_CODE}`);
+    const sig = stateSignature(fresh);
+    if (sig !== _lastSig) {
+      _lastSig = sig;
+      A.tripState = fresh; // activeDay 등 내 화면 상태는 유지, 데이터만 교체
+      renderHeader();
+      renderCurrentScreen();
+    }
+  } catch (_) { /* 일시적 네트워크 오류는 무시하고 다음 주기에 재시도 */ }
 }
 
 // ---------------- 헤더 ----------------
@@ -355,7 +425,8 @@ function renderEditScreen() {
   attachMapTo(el("editMapBox"));
 
   const dc = dayColor(A.activeDay);
-  el("editMapLabel").textContent = `Day ${A.activeDay} · ${fmtDate(dayDate(A.activeDay))}`;
+  const wEdit = A.weatherByDate && A.weatherByDate[dayDate(A.activeDay)];
+  el("editMapLabel").textContent = `Day ${A.activeDay} · ${fmtDate(dayDate(A.activeDay))}${wEdit ? " · " + weatherLabel(wEdit) : ""}`;
   el("editMapLabel").style.color = dc.base;
 
   renderDayTabs(el("editDayTabs"), A.activeDay, (d) => { A.activeDay = d; renderEditScreen(); });
@@ -586,7 +657,8 @@ function renderTodayScreen() {
   el("todayTitle").textContent = `오늘 · Day ${dayIndex}`;
   const weekday = ["일", "월", "화", "수", "목", "금", "토"][new Date().getDay()];
   const now = new Date();
-  el("todaySub").textContent = `${dayDate(dayIndex).slice(5).replace("-", ".")} (${weekday}) · 지금 ${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
+  const wToday = A.weatherByDate && A.weatherByDate[dayDate(dayIndex)];
+  el("todaySub").textContent = `${dayDate(dayIndex).slice(5).replace("-", ".")} (${weekday}) · 지금 ${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}${wToday ? " · " + weatherLabel(wToday) : ""}`;
   el("todayFill").style.width = total ? `${Math.round((done / total) * 100)}%` : "0%";
   el("todayFill").style.background = dc.base;
   el("todayCount").textContent = `${done}/${total} 방문`;
@@ -735,6 +807,10 @@ function openInviteSheet() {
       <span>${escapeHtml(link)}</span>
       <button class="btn btn-dark" id="copyLinkBtn">복사</button>
     </div>
+    <div style="display:flex;gap:8px;margin-top:12px">
+      <button class="btn btn-outline" id="copyRoLinkBtn" style="flex:1">👀 읽기 전용 링크</button>
+      <button class="btn btn-outline" id="exportIcsBtn" style="flex:1">📅 캘린더(.ics)</button>
+    </div>
     ${isMaster ? '<div style="font-size:11.5px;color:var(--text-muted);margin-top:16px;margin-bottom:-4px">같은 사람이 다른 기기로 들어오면 중복 등록돼요. ✕로 정리할 수 있어요.</div>' : ""}
     <div style="display:flex;flex-direction:column;gap:10px;margin-top:16px">${rows}</div>
     ${!isMaster && A.tripState.trip.has_master_password ? '<button class="btn btn-outline" id="masterLoginBtn" style="margin-top:16px">🔑 마스터로 로그인</button>' : ""}
@@ -786,6 +862,63 @@ function openInviteSheet() {
       alert(link);
     }
   });
+
+  const roLink = `${link}&ro=1`;
+  el("copyRoLinkBtn").addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(roLink);
+      el("copyRoLinkBtn").textContent = "복사됨 ✓";
+      setTimeout(() => { const b = el("copyRoLinkBtn"); if (b) b.textContent = "👀 읽기 전용 링크"; }, 1800);
+    } catch (_) { alert(roLink); }
+  });
+  el("exportIcsBtn").addEventListener("click", downloadICS);
+}
+
+// 일정 항목들을 .ics(캘린더) 파일로 만들어 다운로드한다.
+function buildICS() {
+  const t = A.tripState.trip;
+  const pad = (n) => String(n).padStart(2, "0");
+  const now = new Date();
+  const stamp = `${now.getUTCFullYear()}${pad(now.getUTCMonth() + 1)}${pad(now.getUTCDate())}T${pad(now.getUTCHours())}${pad(now.getUTCMinutes())}${pad(now.getUTCSeconds())}Z`;
+  const esc = (s) => String(s == null ? "" : s).replace(/([,;\\])/g, "\\$1").replace(/\n/g, "\\n");
+  const lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//TripFlow//KR//", "CALSCALE:GREGORIAN", `X-WR-CALNAME:${esc(t.name)}`];
+  A.tripState.items
+    .filter((it) => it.day_date)
+    .sort((a, b) => (a.day_date + (a.start_time || "")).localeCompare(b.day_date + (b.start_time || "")))
+    .forEach((it) => {
+      const date = it.day_date.replace(/-/g, "");
+      const cat = CATEGORIES[it.category];
+      const summary = `${cat ? cat.emoji + " " : ""}${it.place_name}`;
+      lines.push("BEGIN:VEVENT");
+      lines.push(`UID:${it.id}@tripflow`);
+      lines.push(`DTSTAMP:${stamp}`);
+      if (it.start_time) {
+        const [h, m] = it.start_time.slice(0, 5).split(":").map(Number);
+        lines.push(`DTSTART:${date}T${pad(h)}${pad(m)}00`);
+        const endMin = h * 60 + m + (it.duration_minutes || 60);
+        lines.push(`DTEND:${date}T${pad(Math.floor(endMin / 60) % 24)}${pad(endMin % 60)}00`);
+      } else {
+        lines.push(`DTSTART;VALUE=DATE:${date}`);
+      }
+      lines.push(`SUMMARY:${esc(summary)}`);
+      if (it.address) lines.push(`LOCATION:${esc(it.address)}`);
+      if (it.notes) lines.push(`DESCRIPTION:${esc(it.notes)}`);
+      lines.push("END:VEVENT");
+    });
+  lines.push("END:VCALENDAR");
+  return lines.join("\r\n");
+}
+function downloadICS() {
+  const blob = new Blob([buildICS()], { type: "text/calendar;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `${(A.tripState.trip.name || "trip").replace(/[^\w가-힣]+/g, "_")}.ics`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  showToast("캘린더 파일을 내보냈어요");
 }
 
 // 마스터로 로그인: 이름 + 비밀번호가 맞으면 현재 기기가 마스터가 된다(기기 이동 대응).
