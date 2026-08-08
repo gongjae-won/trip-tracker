@@ -12,7 +12,9 @@ const A = {
   mapMarkers: [],
   mapRenderers: [],
   selectedItemId: null,
-  weatherByDate: null // { 'YYYY-MM-DD': {code,tmax,tmin} }
+  weatherByDate: null, // { 'YYYY-MM-DD': {code,tmax,tmin} }
+  weatherExpanded: false, // 일별 날씨 박스 클릭 시 시간별 펼침 여부
+  hourlyCache: {} // { 'date_lat_lng': [{time,temp,code,pop}] }
 };
 
 const el = (id) => document.getElementById(id);
@@ -200,6 +202,70 @@ async function loadWeather() {
     try { localStorage.setItem(cacheKey, JSON.stringify({ t: Date.now(), data: result })); } catch (_) {}
     renderCurrentScreen();
   } catch (_) { /* 날씨는 부가 기능이라 실패해도 무시 */ }
+}
+
+// 일별 날씨 박스 토글 → 시간별 패널 펼침/접힘
+function toggleHourly() {
+  A.weatherExpanded = !A.weatherExpanded;
+  const caret = document.querySelector("#wxToggle .wx-caret");
+  if (caret) caret.textContent = A.weatherExpanded ? "▲" : "▼";
+  renderHourlyPanel();
+}
+
+// 시간별 날씨(Open-Meteo, 최대 16일). 특정 날짜·좌표를 lazy 로드+캐시.
+async function fetchHourly(lat, lng, date) {
+  const key = `${date}_${lat.toFixed(2)}_${lng.toFixed(2)}`;
+  if (A.hourlyCache[key]) return A.hourlyCache[key];
+  const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lng}` +
+    `&hourly=temperature_2m,weather_code,precipitation_probability&timezone=auto&start_date=${date}&end_date=${date}`;
+  const res = await fetch(url);
+  const j = await res.json();
+  const h = j.hourly;
+  const arr = (h && h.time ? h.time : []).map((t, i) => ({
+    hour: parseInt(t.slice(11, 13), 10),
+    temp: h.temperature_2m[i],
+    code: h.weather_code[i],
+    pop: h.precipitation_probability ? h.precipitation_probability[i] : null
+  }));
+  A.hourlyCache[key] = arr;
+  return arr;
+}
+
+// 지도 박스 안쪽 하단에 시간별 날씨 스트립을 그린다(박스를 벗어나지 않음).
+async function renderHourlyPanel() {
+  const box = el("editMapBox");
+  if (!box) return;
+  const existing = el("wxHourly");
+  if (existing) existing.remove();
+  if (!A.weatherExpanded) return;
+
+  const date = dayDate(A.activeDay);
+  const di = A.tripState.items.find((i) => i.day_index === A.activeDay && i.lat != null && i.lng != null)
+    || A.tripState.items.find((i) => i.lat != null && i.lng != null);
+  if (!di) return;
+
+  const panel = document.createElement("div");
+  panel.id = "wxHourly";
+  panel.className = "wx-hourly pop-in";
+  panel.innerHTML = '<div class="wx-hourly-msg">시간별 예보 불러오는 중…</div>';
+  box.appendChild(panel);
+
+  let hours = [];
+  try { hours = await fetchHourly(di.lat, di.lng, date); } catch (_) { hours = []; }
+  if (!A.weatherExpanded) { panel.remove(); return; } // 로딩 중 닫혔으면 취소
+  if (!el("wxHourly")) return; // 화면 전환 등으로 사라졌으면 중단
+
+  if (!hours.length) {
+    panel.innerHTML = '<div class="wx-hourly-msg">시간별 예보가 없어요</div>';
+    return;
+  }
+  panel.innerHTML = `<div class="wx-hourly-row">${hours.map((h) => `
+    <div class="wx-hour">
+      <div class="wx-h-time">${h.hour}시</div>
+      <div class="wx-h-emoji">${weatherEmoji(h.code)}</div>
+      <div class="wx-h-temp">${Math.round(h.temp)}°</div>
+      <div class="wx-h-pop">${h.pop != null ? h.pop + "%" : ""}</div>
+    </div>`).join("")}</div>`;
 }
 
 async function refreshState() {
@@ -474,8 +540,13 @@ function renderEditScreen() {
 
   const dc = dayColor(A.activeDay);
   const wEdit = A.weatherByDate && A.weatherByDate[dayDate(A.activeDay)];
-  el("editMapLabel").textContent = `Day ${A.activeDay} · ${fmtDate(dayDate(A.activeDay))}${wEdit ? " · " + weatherLabel(wEdit) : ""}`;
+  el("editMapLabel").innerHTML = `Day ${A.activeDay} · ${fmtDate(dayDate(A.activeDay))}` +
+    (wEdit ? ` · <span class="wx-toggle" id="wxToggle" role="button" tabindex="0">${weatherLabel(wEdit)}<span class="wx-caret">${A.weatherExpanded ? "▲" : "▼"}</span></span>` : "");
   el("editMapLabel").style.color = dc.base;
+  if (wEdit) {
+    el("wxToggle").addEventListener("click", (e) => { e.stopPropagation(); toggleHourly(); });
+  }
+  renderHourlyPanel();
 
   renderDayTabs(el("editDayTabs"), A.activeDay, (d) => { A.activeDay = d; renderEditScreen(); });
 
