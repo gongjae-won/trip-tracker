@@ -2,8 +2,10 @@
 // - 단기예보(getVilageFcst): 0~+2/3일, 위경도→격자(nx,ny), 상세.
 // - 중기예보(getMidTa/getMidLandFcst): +3~+10일, 지역코드(regId), 오전/오후.
 // KMA가 커버 못하는 날짜는 결과에서 빼고, 프론트가 Open-Meteo로 채운다.
-const AUTH_KEY = process.env.KMA_SERVICE_KEY;
+const AUTH_KEY = process.env.KMA_SERVICE_KEY;   // 기상청 API 허브 authKey (우선)
 const HUB = "https://apihub.kma.go.kr/api/typ02/openApi";
+const GOV_KEY = process.env.KMA_GOV_KEY;        // data.go.kr serviceKey(Encoding) — apihub 실패 시 폴백(동일 데이터)
+const GOV = "https://apis.data.go.kr/1360000";
 
 // 위경도 → 기상청 격자(nx,ny) : 기상청 제공 DFS/LCC 변환
 function toGrid(lat, lon) {
@@ -94,16 +96,30 @@ async function fetchJson(url) {
   try { return JSON.parse(txt); } catch (_) { return null; }
 }
 
+// 동일한 기상청 예보를 apihub(authKey) 우선 호출, resultCode가 정상(00) 아니면 data.go.kr(serviceKey)로 폴백.
+async function callKma(service, op, params) {
+  const qs = Object.entries(params).map(([k, v]) => `${k}=${v}`).join("&");
+  const urls = [];
+  if (AUTH_KEY) urls.push(`${HUB}/${service}/${op}?authKey=${AUTH_KEY}&${qs}`);
+  if (GOV_KEY) urls.push(`${GOV}/${service}/${op}?serviceKey=${GOV_KEY}&${qs}`);
+  let last = null;
+  for (const url of urls) {
+    const j = await fetchJson(url);
+    last = j;
+    if (j?.response?.header?.resultCode === "00") return j;
+  }
+  return last;
+}
+
 async function getKmaDaily(lat, lng, startKey, endKey) {
-  if (!AUTH_KEY) return {};
+  if (!AUTH_KEY && !GOV_KEY) return {};
   const result = {};
   const grid = toGrid(lat, lng);
 
   // 1) 단기예보
   try {
     const { base_date, base_time } = shortBase();
-    const url = `${HUB}/VilageFcstInfoService_2.0/getVilageFcst?authKey=${AUTH_KEY}&numOfRows=1000&pageNo=1&dataType=JSON&base_date=${base_date}&base_time=${base_time}&nx=${grid.nx}&ny=${grid.ny}`;
-    const j = await fetchJson(url);
+    const j = await callKma("VilageFcstInfoService_2.0", "getVilageFcst", { numOfRows: 1000, pageNo: 1, dataType: "JSON", base_date, base_time, nx: grid.nx, ny: grid.ny });
     const items = j?.response?.body?.items?.item || [];
     const byDate = {};
     for (const it of items) {
@@ -131,8 +147,8 @@ async function getKmaDaily(lat, lng, startKey, endKey) {
     const { fc, date: fcDate } = midTmFc();
     const fcBase = new Date(`${fcDate.slice(0, 4)}-${fcDate.slice(4, 6)}-${fcDate.slice(6, 8)}T00:00:00Z`);
     const [ta, land] = await Promise.all([
-      fetchJson(`${HUB}/MidFcstInfoService/getMidTa?authKey=${AUTH_KEY}&numOfRows=10&pageNo=1&dataType=JSON&regId=${region.temp}&tmFc=${fc}`),
-      fetchJson(`${HUB}/MidFcstInfoService/getMidLandFcst?authKey=${AUTH_KEY}&numOfRows=10&pageNo=1&dataType=JSON&regId=${region.land}&tmFc=${fc}`)
+      callKma("MidFcstInfoService", "getMidTa", { numOfRows: 10, pageNo: 1, dataType: "JSON", regId: region.temp, tmFc: fc }),
+      callKma("MidFcstInfoService", "getMidLandFcst", { numOfRows: 10, pageNo: 1, dataType: "JSON", regId: region.land, tmFc: fc })
     ]);
     const taItem = ta?.response?.body?.items?.item?.[0];
     const landItem = land?.response?.body?.items?.item?.[0];
