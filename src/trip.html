@@ -29,8 +29,14 @@
       </div>
       <div class="resize-handle" id="resizeHandle"><div class="grip"></div></div>
       <div class="day-tabs" id="editDayTabs"></div>
+      <div class="list-toolbar">
+        <button class="mini-btn" id="sortTimeBtn">🕒 시간순 정렬</button>
+      </div>
       <div class="item-list" id="itemList"></div>
-      <button class="add-item-btn" id="addItemBtn">＋ 이 날에 장소 추가</button>
+      <div style="display:flex;gap:8px;padding:0 14px 10px">
+        <button class="add-item-btn" id="addItemBtn" style="flex:1;margin:0">＋ 이 날에 장소 추가</button>
+        <button class="ai-edit-btn" id="aiEditBtn">✨ AI 수정</button>
+      </div>
     </div>
 
     <div id="screenMap" style="display:none;flex:1;position:relative;min-height:0">
@@ -60,10 +66,20 @@
       </div>
     </div>
 
+    <div id="screenBudget" style="display:none;flex:1;flex-direction:column;min-height:0;overflow-y:auto">
+      <div class="budget-screen" id="budgetInner"></div>
+    </div>
+
+    <div id="screenRetro" style="display:none;flex:1;flex-direction:column;min-height:0;overflow-y:auto">
+      <div class="retro-screen" id="retroInner"></div>
+    </div>
+
     <div class="tab-bar">
       <button data-screen="edit"><span class="dot"></span><span>일정</span></button>
       <button data-screen="map"><span class="dot"></span><span>지도</span></button>
       <button data-screen="today"><span class="dot"></span><span>오늘</span></button>
+      <button data-screen="budget"><span class="dot"></span><span>경비</span></button>
+      <button data-screen="retro"><span class="dot"></span><span>회고</span></button>
     </div>
   </div>
 </div>

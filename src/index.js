@@ -303,53 +303,8 @@ function showError(msg) {
   box.style.display = "";
 }
 
-let placesService = null;
-function getPlacesService() {
-  if (!placesService) {
-    const div = document.createElement("div");
-    document.body.appendChild(div);
-    placesService = new google.maps.places.PlacesService(div);
-  }
-  return placesService;
-}
-function geocodeCity(query) {
-  return new Promise((resolve) => {
-    new google.maps.Geocoder().geocode({ address: query }, (results, status) => {
-      if (status === "OK" && results && results[0]) {
-        resolve({ lat: results[0].geometry.location.lat(), lng: results[0].geometry.location.lng() });
-      } else {
-        resolve(null);
-      }
-    });
-  });
-}
-function haversineKm(a, b) {
-  const R = 6371, toRad = (d) => (d * Math.PI) / 180;
-  const dLat = toRad(b.lat - a.lat), dLng = toRad(b.lng - a.lng);
-  const x = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * Math.sin(dLng / 2) ** 2;
-  return R * 2 * Math.atan2(Math.sqrt(x), Math.sqrt(1 - x));
-}
-// cityCenter로 location bias를 줘도 구글 텍스트 검색은 "약한 힌트"일 뿐이라, 흔한 이름(카페 등)은
-// 엉뚱한 지역의 동명 장소로 잡힐 수 있다. 그래서 결과가 도시 중심에서 너무 멀면(120km) 버린다.
-function textSearchPlace(query, cityCenter) {
-  return new Promise((resolve) => {
-    const request = { query };
-    if (cityCenter) {
-      request.location = new google.maps.LatLng(cityCenter.lat, cityCenter.lng);
-      request.radius = 60000;
-    }
-    getPlacesService().textSearch(request, (results, status) => {
-      if (status === google.maps.places.PlacesServiceStatus.OK && results && results[0]) {
-        const r = results[0];
-        const loc = { lat: r.geometry.location.lat(), lng: r.geometry.location.lng() };
-        if (cityCenter && haversineKm(cityCenter, loc) > 120) return resolve(null);
-        resolve({ ...loc, address: r.formatted_address || "" });
-      } else {
-        resolve(null);
-      }
-    });
-  });
-}
+// Places 좌표 resolve 헬퍼(getPlacesService/geocodeCity/haversineKm/textSearchPlace)는
+// trip.js의 AI 일정 수정에서도 재사용하므로 shared.js로 옮겼다.
 
 function setGenPhrase(text) { el("genPhrase").textContent = text; }
 function showGenOverlay() { el("genOverlay").style.display = "flex"; }
@@ -443,7 +398,8 @@ el("createBtn").addEventListener("click", async () => {
         flight_out: flightOut, flight_in: flightIn,
         accommodation, style,
         creator_client_id: getClientId(),
-        creator_name: myName
+        creator_name: myName,
+        master_password: el("fMasterPw").value.trim() || undefined
       })
     });
 
@@ -472,6 +428,7 @@ el("joinBtn").addEventListener("click", async () => {
   const name = el("jName").value.trim();
   if (!code || !name) return showError("참여 코드와 이름을 입력해주세요.");
 
+  const masterPw = el("jMasterPw").value.trim();
   el("joinBtn").disabled = true;
   el("joinBtn").textContent = "참여하는 중...";
   try {
@@ -480,6 +437,20 @@ el("joinBtn").addEventListener("click", async () => {
       method: "POST",
       body: JSON.stringify({ client_id: getClientId(), name })
     });
+    // 마스터 비밀번호를 입력했으면 마스터 로그인까지 시도(틀리면 안내하고 일반 참여는 유지).
+    if (masterPw) {
+      try {
+        await apiFetch(`/api/trips/${code}/master-login`, {
+          method: "POST",
+          body: JSON.stringify({ client_id: getClientId(), name, password: masterPw })
+        });
+      } catch (mErr) {
+        showError(`참여는 됐지만 마스터 로그인 실패: ${mErr.message}`);
+        el("joinBtn").disabled = false;
+        el("joinBtn").textContent = "참여하기";
+        return;
+      }
+    }
     window.location.href = `trip.html?code=${code}`;
   } catch (err) {
     showError(err.message);

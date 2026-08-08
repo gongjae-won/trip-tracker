@@ -156,6 +156,8 @@ function showScreen(screen) {
   el("screenEdit").style.display = screen === "edit" ? "flex" : "none";
   el("screenMap").style.display = screen === "map" ? "flex" : "none";
   el("screenToday").style.display = screen === "today" ? "flex" : "none";
+  el("screenBudget").style.display = screen === "budget" ? "flex" : "none";
+  el("screenRetro").style.display = screen === "retro" ? "flex" : "none";
   document.querySelectorAll(".tab-bar button").forEach((btn) => {
     const active = btn.dataset.screen === screen;
     btn.classList.toggle("active", active);
@@ -168,6 +170,8 @@ function renderCurrentScreen() {
   if (A.screen === "edit") renderEditScreen();
   else if (A.screen === "map") renderMapScreen();
   else if (A.screen === "today") renderTodayScreen();
+  else if (A.screen === "budget") renderBudgetScreen();
+  else if (A.screen === "retro") renderRetroScreen();
 }
 
 // ---------------- 지도 공용 ----------------
@@ -290,6 +294,34 @@ async function drawRoute(items, color, opts = {}) {
 function bindEditScreen() {
   el("goMapFullBtn").addEventListener("click", () => showScreen("map"));
   el("addItemBtn").addEventListener("click", () => openPlaceFormSheet({ mode: "add", dayIndex: A.activeDay }));
+  el("aiEditBtn").addEventListener("click", openAiEditSheet);
+  el("sortTimeBtn").addEventListener("click", sortDayByTime);
+}
+
+// 해당 일의 '일반' 일정만 시작 시간 순으로 정렬한다. 공항(move)·자동 숙소(stay: 밤 숙소/출발 숙소)는
+// sort_order 고정값(-1000/-900/500/1000)을 그대로 두어 맨 앞/맨 뒤에 남는다. 정렬 대상엔 0..n-1을 부여.
+async function sortDayByTime() {
+  const normal = itemsForDay(A.activeDay).filter((i) => i.category !== "move" && i.category !== "stay");
+  if (normal.length < 2) { showToast("정렬할 일정이 2개 이상 필요해요"); return; }
+  const sorted = [...normal].sort((a, b) => {
+    const ta = a.start_time || "99:99:99";
+    const tb = b.start_time || "99:99:99";
+    if (ta !== tb) return ta.localeCompare(tb);
+    return a.sort_order - b.sort_order; // 같은 시간이면 기존 순서 유지
+  });
+  const ids = sorted.map((i) => i.id);
+  const btn = el("sortTimeBtn");
+  btn.disabled = true;
+  try {
+    await apiFetch(`/api/trips/${TRIP_CODE}/items/reorder`, { method: "PUT", body: JSON.stringify({ order: ids }) });
+    await refreshState();
+    renderEditScreen();
+    showToast("시간순으로 정렬했어요");
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    const b = el("sortTimeBtn"); if (b) b.disabled = false;
+  }
 }
 // #appBody 체인이 min-height(정해지지 않은 높이)로 늘어나는 flex 레이아웃이라, 자손에 height:%를
 // 그대로 주면 브라우저가 0으로 계산해버린다(CSS 퍼센트 하이트 스펙 특성). 그래서 px로 직접 계산한다.
@@ -367,16 +399,18 @@ function renderItemCard(item, orderNum) {
   card.dataset.id = item.id;
   const metaParts = [fmtTime(item.start_time), fmtDuration(item.duration_minutes), cat.label].filter(Boolean);
   const skipped = item.status === "skipped";
+  const memoHtml = item.notes && item.notes.trim() ? `<div class="item-memo">📝 ${escapeHtml(item.notes.trim())}</div>` : "";
   card.innerHTML = `
     <div class="handle">⠿</div>
     <div class="icon-tile" style="background:${dc.tint}">${cat.emoji}</div>
     <div class="body">
       <div class="name-row">
         <span class="pname" style="${skipped ? "text-decoration:line-through;color:var(--text-placeholder)" : ""}">${escapeHtml(item.place_name)}</span>
-        ${item.is_added ? '<span class="badge badge-added">즉흥</span>' : '<span class="badge badge-user">직접 추가</span>'}
+        ${item.is_added ? '<span class="badge badge-added">즉흥</span>' : (item.category === "stay" || item.category === "move" ? "" : '<span class="badge badge-user">직접 추가</span>')}
         ${item.status === "visited" ? '<span class="badge" style="background:' + dc.tint + ';color:' + dc.base + '">방문 완료 ✓</span>' : ""}
       </div>
       <div class="meta">${metaParts.join(" · ") || "시간 미정"}</div>
+      ${memoHtml}
     </div>
     <div class="num" style="border-color:${dc.base};color:${dc.base}">${orderNum}</div>
     <button type="button" class="item-more-btn" aria-label="일정 더보기">⋯</button>
@@ -529,6 +563,7 @@ function showMiniCard(item) {
     <div style="flex:1;min-width:0">
       <div style="display:flex;align-items:center;gap:6px"><span style="font-weight:800;font-size:14px">${escapeHtml(item.place_name)}</span><span style="font-size:14px">${cat.emoji}</span></div>
       <div style="font-size:11.5px;color:var(--text-muted);margin-top:2px">Day ${item.day_index} · ${fmtTime(item.start_time) || "시간 미정"}${item.duration_minutes ? " · " + fmtDuration(item.duration_minutes) : ""}</div>
+      ${item.notes && item.notes.trim() ? `<div class="item-memo" style="margin-top:4px">📝 ${escapeHtml(item.notes.trim())}</div>` : ""}
       <div style="display:flex;align-items:center;gap:6px;margin-top:6px">
         <span class="status-pill" style="background:${stBg};color:${stFg}">${stLabel}</span>
         ${byText ? `<span style="font-size:10.5px;color:var(--text-muted)">${escapeHtml(byText)}</span>` : ""}
@@ -607,6 +642,7 @@ function renderTimelineCard(item, dc, isNext) {
             ${item.is_added ? '<span class="badge badge-added">즉흥</span>' : ""}
           </div>
           <div class="meta">${[fmtTime(item.start_time), fmtDuration(item.duration_minutes), cat.label].filter(Boolean).join(" · ") || "시간 미정"}</div>
+          ${item.notes && item.notes.trim() ? `<div class="item-memo">📝 ${escapeHtml(item.notes.trim())}</div>` : ""}
         </div>
         <div style="display:flex;flex-direction:column;align-items:flex-end;gap:4px">${stChipHtml}<span style="display:flex">${byAvatars}</span></div>
       </div>
@@ -669,13 +705,21 @@ function closeSheet() { el("sheetRoot").innerHTML = ""; }
 
 function openInviteSheet() {
   const link = `${window.location.origin}${window.location.pathname}?code=${TRIP_CODE}`;
+  const masterId = A.tripState.trip.master_client_id;
+  const isMaster = masterId && masterId === getClientId();
   const rows = A.tripState.participants
-    .map((p, idx) => `
+    .map((p) => {
+      const pIsMaster = p.client_id === masterId;
+      const delBtn = isMaster && !pIsMaster
+        ? `<button type="button" class="member-del" data-id="${p.id}" aria-label="참여자 삭제">✕</button>`
+        : `<span class="mrole">${pIsMaster ? "만든 사람" : "참여 중"}</span>`;
+      return `
       <div class="member-row">
         <span class="avatar" style="background:${p.color}">${initials(p.name)}</span>
         <span class="mname">${escapeHtml(p.name)}</span>
-        <span class="mrole">${idx === 0 ? "만든 사람" : "참여 중"}</span>
-      </div>`)
+        ${delBtn}
+      </div>`;
+    })
     .join("");
   openSheet(`
     <div class="sheet-grab"></div>
@@ -691,8 +735,39 @@ function openInviteSheet() {
       <span>${escapeHtml(link)}</span>
       <button class="btn btn-dark" id="copyLinkBtn">복사</button>
     </div>
+    ${isMaster ? '<div style="font-size:11.5px;color:var(--text-muted);margin-top:16px;margin-bottom:-4px">같은 사람이 다른 기기로 들어오면 중복 등록돼요. ✕로 정리할 수 있어요.</div>' : ""}
     <div style="display:flex;flex-direction:column;gap:10px;margin-top:16px">${rows}</div>
+    ${!isMaster && A.tripState.trip.has_master_password ? '<button class="btn btn-outline" id="masterLoginBtn" style="margin-top:16px">🔑 마스터로 로그인</button>' : ""}
   `);
+
+  const mlBtn = el("masterLoginBtn");
+  if (mlBtn) {
+    mlBtn.addEventListener("click", () => openMasterLoginSheet());
+  }
+
+  el("sheetRoot").querySelectorAll(".member-del").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const p = A.tripState.participants.find((x) => x.id === btn.dataset.id);
+      if (!p) return;
+      if (!confirm(`'${p.name}' 참여자를 삭제할까요? 이 사람의 체크인 기록도 함께 지워져요.`)) return;
+      btn.disabled = true;
+      try {
+        await apiFetch(`/api/trips/${TRIP_CODE}/participants/${p.id}`, {
+          method: "DELETE",
+          body: JSON.stringify({ requester_client_id: getClientId() })
+        });
+        await refreshState();
+        renderHeader();
+        renderCurrentScreen();
+        closeSheet();
+        openInviteSheet();
+        showToast("참여자를 삭제했어요");
+      } catch (err) {
+        btn.disabled = false;
+        showToast(err.message);
+      }
+    });
+  });
   el("copyCodeBtn").addEventListener("click", async () => {
     try {
       await navigator.clipboard.writeText(TRIP_CODE);
@@ -709,6 +784,51 @@ function openInviteSheet() {
       setTimeout(() => { const b = el("copyLinkBtn"); if (b) b.textContent = "복사"; }, 1800);
     } catch (_) {
       alert(link);
+    }
+  });
+}
+
+// 마스터로 로그인: 이름 + 비밀번호가 맞으면 현재 기기가 마스터가 된다(기기 이동 대응).
+function openMasterLoginSheet() {
+  const masterName = A.tripState.trip.master_name || "";
+  const sheet = openSheet(`
+    <div class="sheet-grab"></div>
+    <div class="sheet-title">🔑 마스터로 로그인</div>
+    <div class="sheet-desc">만든 사람 이름과 비밀번호를 입력하면 이 기기가 마스터가 돼요.</div>
+    <div style="display:flex;flex-direction:column;gap:12px;margin-top:14px">
+      <div>
+        <div class="field-label">마스터 이름</div>
+        <input class="field-input" id="mlName" value="${escapeHtml(masterName)}" placeholder="만든 사람 이름">
+      </div>
+      <div>
+        <div class="field-label">마스터 비밀번호</div>
+        <input type="password" class="field-input" id="mlPw" inputmode="numeric" placeholder="비밀번호">
+      </div>
+      <div class="error-banner" id="mlError" style="display:none"></div>
+      <button class="btn btn-primary" id="mlSubmit">로그인</button>
+    </div>
+  `);
+  sheet.querySelector("#mlSubmit").addEventListener("click", async () => {
+    const name = el("mlName").value.trim();
+    const password = el("mlPw").value.trim();
+    const errBox = el("mlError");
+    if (!password) { errBox.style.display = ""; errBox.textContent = "비밀번호를 입력해주세요."; return; }
+    const btn = el("mlSubmit"); btn.disabled = true; btn.textContent = "로그인 중...";
+    try {
+      await apiFetch(`/api/trips/${TRIP_CODE}/master-login`, {
+        method: "POST",
+        body: JSON.stringify({ client_id: getClientId(), name, password })
+      });
+      if (name) saveName(name);
+      await refreshState();
+      renderHeader();
+      renderCurrentScreen();
+      closeSheet();
+      openInviteSheet();
+      showToast("마스터로 로그인했어요");
+    } catch (err) {
+      btn.disabled = false; btn.textContent = "로그인";
+      errBox.style.display = ""; errBox.textContent = err.message;
     }
   });
 }
@@ -1146,6 +1266,509 @@ function openPlaceFormSheet({ mode, dayIndex, item, added = false }) {
       errBox.style.display = ""; errBox.textContent = err.message;
     }
   });
+}
+
+// ---------------- 경비 ----------------
+function renderBudgetScreen() {
+  const t = A.tripState.trip;
+  const currency = t.currency || "KRW";
+  const expenses = A.tripState.expenses || [];
+  const total = expenses.reduce((s, e) => s + (Number(e.amount) || 0), 0);
+  const budget = t.budget != null ? Number(t.budget) : null;
+  const remaining = budget != null ? budget - total : null;
+  const pct = budget && budget > 0 ? Math.min(100, Math.round((total / budget) * 100)) : 0;
+  const over = budget != null && remaining < 0;
+
+  // 카테고리별 합계
+  const byCat = {};
+  for (const e of expenses) {
+    const key = EXPENSE_CATEGORIES[e.category] ? e.category : "etc";
+    byCat[key] = (byCat[key] || 0) + (Number(e.amount) || 0);
+  }
+  const catRows = Object.entries(byCat)
+    .sort((a, b) => b[1] - a[1])
+    .map(([key, sum]) => {
+      const c = EXPENSE_CATEGORIES[key];
+      const w = total > 0 ? Math.round((sum / total) * 100) : 0;
+      return `
+        <div class="cat-row">
+          <div class="cat-head"><span>${c.emoji} ${c.label}</span><span class="cat-amt">${fmtMoney(sum, currency)} · ${w}%</span></div>
+          <div class="cat-bar"><div class="cat-bar-fill" style="width:${w}%"></div></div>
+        </div>`;
+    })
+    .join("");
+
+  // 지출 목록 (최근 날짜/등록 순)
+  const sorted = [...expenses].sort((a, b) => {
+    const da = a.spent_on || "", db = b.spent_on || "";
+    if (da !== db) return db.localeCompare(da);
+    return (b.created_at || "").localeCompare(a.created_at || "");
+  });
+  const listHtml = sorted.length
+    ? sorted.map((e) => {
+        const c = EXPENSE_CATEGORIES[e.category] || EXPENSE_CATEGORIES.etc;
+        const dateLabel = e.spent_on ? fmtDate(e.spent_on) : "날짜 미정";
+        return `
+          <div class="expense-row" data-id="${e.id}">
+            <div class="icon-tile" style="background:var(--surface-soft-2)">${c.emoji}</div>
+            <div style="flex:1;min-width:0">
+              <div class="expense-title">${escapeHtml(e.title)}</div>
+              <div class="expense-meta">${c.label} · ${dateLabel}</div>
+            </div>
+            <div class="expense-amt">${fmtMoney(e.amount, currency)}</div>
+          </div>`;
+      }).join("")
+    : '<div class="empty-state">아직 지출 기록이 없어요.<br>아래 버튼으로 지출을 추가해보세요.</div>';
+
+  const summaryTop = budget != null
+    ? `
+      <div class="budget-figures">
+        <div><div class="bf-label">예산</div><div class="bf-value">${fmtMoney(budget, currency)}</div></div>
+        <div><div class="bf-label">쓴 돈</div><div class="bf-value">${fmtMoney(total, currency)}</div></div>
+        <div><div class="bf-label">${over ? "초과" : "남은 돈"}</div><div class="bf-value" style="color:${over ? "var(--diff-del-badge-fg)" : "var(--text-primary)"}">${fmtMoney(Math.abs(remaining), currency)}</div></div>
+      </div>
+      <div class="budget-bar"><div class="budget-bar-fill" style="width:${pct}%;background:${over ? "var(--diff-del-badge-fg)" : "var(--day-1)"}"></div></div>
+      <div class="budget-bar-caption">${over ? `예산보다 ${fmtMoney(Math.abs(remaining), currency)} 더 썼어요` : `${pct}% 사용`}</div>`
+    : `
+      <div class="budget-figures">
+        <div><div class="bf-label">쓴 돈</div><div class="bf-value">${fmtMoney(total, currency)}</div></div>
+      </div>
+      <div class="budget-bar-caption">예산을 설정하면 남은 돈을 추적할 수 있어요.</div>`;
+
+  el("budgetInner").innerHTML = `
+    <div class="budget-card">
+      <div class="budget-card-head">
+        <div class="budget-card-title">여행 경비</div>
+        <button type="button" class="btn btn-outline" id="editBudgetBtn" style="padding:6px 10px;font-size:12px">예산 설정</button>
+      </div>
+      ${summaryTop}
+    </div>
+
+    ${catRows ? `<div class="budget-section"><div class="budget-section-title">카테고리별</div>${catRows}</div>` : ""}
+
+    <div class="budget-section">
+      <div class="budget-section-title">지출 내역 <span style="color:var(--text-muted);font-weight:500">(${expenses.length})</span></div>
+      <div class="expense-list">${listHtml}</div>
+    </div>
+
+    <button class="add-item-btn" id="addExpenseBtn">＋ 지출 추가</button>
+  `;
+
+  el("editBudgetBtn").addEventListener("click", openBudgetSheet);
+  el("addExpenseBtn").addEventListener("click", () => openExpenseSheet({ mode: "add" }));
+  el("budgetInner").querySelectorAll(".expense-row").forEach((row) => {
+    row.addEventListener("click", () => {
+      const exp = (A.tripState.expenses || []).find((e) => e.id === row.dataset.id);
+      if (exp) openExpenseSheet({ mode: "edit", expense: exp });
+    });
+  });
+}
+
+function openBudgetSheet() {
+  const t = A.tripState.trip;
+  const curOptions = CURRENCIES
+    .map((c) => `<option value="${c}" ${(t.currency || "KRW") === c ? "selected" : ""}>${c}</option>`)
+    .join("");
+  const sheet = openSheet(`
+    <div class="sheet-grab"></div>
+    <div class="sheet-title">예산 설정</div>
+    <div class="sheet-desc">여행 전체 예산과 통화를 정해요.</div>
+    <div style="display:flex;flex-direction:column;gap:12px;margin-top:14px">
+      <div style="display:flex;gap:10px">
+        <div style="flex:2">
+          <div class="field-label">예산 총액</div>
+          <input type="number" inputmode="numeric" min="0" class="field-input" id="budgetAmountInput" placeholder="예: 1000000" value="${t.budget != null ? Number(t.budget) : ""}">
+        </div>
+        <div style="flex:1">
+          <div class="field-label">통화</div>
+          <select class="field-input" id="budgetCurrencySelect">${curOptions}</select>
+        </div>
+      </div>
+      <div class="error-banner" id="budgetSheetError" style="display:none"></div>
+      <button class="btn btn-primary" id="budgetSheetSubmit">저장하기</button>
+    </div>
+  `);
+  sheet.querySelector("#budgetSheetSubmit").addEventListener("click", async () => {
+    const raw = el("budgetAmountInput").value.trim();
+    const body = {
+      name: t.name, city: t.city, country: t.country,
+      start_date: t.start_date, end_date: t.end_date,
+      budget: raw === "" ? null : Number(raw),
+      currency: el("budgetCurrencySelect").value
+    };
+    try {
+      await apiFetch(`/api/trips/${TRIP_CODE}`, { method: "PUT", body: JSON.stringify(body) });
+      await refreshState();
+      closeSheet();
+      renderCurrentScreen();
+      showToast("예산을 저장했어요");
+    } catch (err) {
+      const e = el("budgetSheetError"); e.style.display = ""; e.textContent = err.message;
+    }
+  });
+}
+
+function openExpenseSheet({ mode, expense }) {
+  const isEdit = mode === "edit";
+  const t = A.tripState.trip;
+  const catOptions = Object.entries(EXPENSE_CATEGORIES)
+    .map(([key, c]) => `<option value="${key}" ${isEdit && expense.category === key ? "selected" : ""}>${c.emoji} ${c.label}</option>`)
+    .join("");
+  const sheet = openSheet(`
+    <div class="sheet-grab"></div>
+    <div class="sheet-title">${isEdit ? "지출 수정" : "지출 추가"}</div>
+    <div class="sheet-desc">${isEdit ? "지출 내용을 수정해요." : "새 지출을 기록해요."}</div>
+    <div style="display:flex;flex-direction:column;gap:12px;margin-top:14px">
+      <div>
+        <div class="field-label">내용</div>
+        <input class="field-input" id="expTitleInput" placeholder="예: 라멘, 지하철 카드" value="${isEdit ? escapeHtml(expense.title) : ""}">
+      </div>
+      <div style="display:flex;gap:10px">
+        <div style="flex:2">
+          <div class="field-label">금액 (${t.currency || "KRW"})</div>
+          <input type="number" inputmode="numeric" min="0" class="field-input" id="expAmountInput" placeholder="0" value="${isEdit ? Number(expense.amount) : ""}">
+        </div>
+        <div style="flex:1.4">
+          <div class="field-label">카테고리</div>
+          <select class="field-input" id="expCatSelect">${catOptions}</select>
+        </div>
+      </div>
+      <div>
+        <div class="field-label">날짜 <span style="color:var(--text-disabled);font-weight:500">(선택)</span></div>
+        <input type="date" class="field-input" id="expDateInput" min="${t.start_date}" max="${t.end_date}" value="${isEdit && expense.spent_on ? expense.spent_on : ""}">
+      </div>
+      <div class="error-banner" id="expSheetError" style="display:none"></div>
+      <button class="btn btn-primary" id="expSheetSubmit">${isEdit ? "저장하기" : "추가하기"}</button>
+      ${isEdit ? '<button class="btn btn-outline" id="expDeleteBtn" style="color:var(--danger,#E5484D)">삭제하기</button>' : ""}
+    </div>
+  `);
+
+  sheet.querySelector("#expSheetSubmit").addEventListener("click", async () => {
+    const title = el("expTitleInput").value.trim();
+    const amount = el("expAmountInput").value.trim();
+    const errBox = el("expSheetError");
+    if (!title) { errBox.style.display = ""; errBox.textContent = "지출 내용을 입력해주세요."; return; }
+    if (amount === "" || Number(amount) < 0 || !Number.isFinite(Number(amount))) {
+      errBox.style.display = ""; errBox.textContent = "금액을 올바르게 입력해주세요."; return;
+    }
+    const body = {
+      title,
+      amount: Number(amount),
+      category: el("expCatSelect").value,
+      spent_on: el("expDateInput").value || null
+    };
+    try {
+      if (isEdit) {
+        await apiFetch(`/api/trips/${TRIP_CODE}/expenses/${expense.id}`, { method: "PUT", body: JSON.stringify(body) });
+      } else {
+        await apiFetch(`/api/trips/${TRIP_CODE}/expenses`, { method: "POST", body: JSON.stringify(body) });
+      }
+      await refreshState();
+      closeSheet();
+      renderCurrentScreen();
+    } catch (err) {
+      errBox.style.display = ""; errBox.textContent = err.message;
+    }
+  });
+
+  if (isEdit) {
+    sheet.querySelector("#expDeleteBtn").addEventListener("click", async () => {
+      try {
+        await apiFetch(`/api/trips/${TRIP_CODE}/expenses/${expense.id}`, { method: "DELETE" });
+        await refreshState();
+        closeSheet();
+        renderCurrentScreen();
+        showToast("지출을 삭제했어요");
+      } catch (err) {
+        const e = el("expSheetError"); e.style.display = ""; e.textContent = err.message;
+      }
+    });
+  }
+}
+
+// ---------------- AI 자연어 일정 수정 ----------------
+function openAiEditSheet() {
+  const sheet = openSheet(`
+    <div class="sheet-grab"></div>
+    <div class="sheet-title">✨ AI로 일정 수정</div>
+    <div class="sheet-desc">바꾸고 싶은 걸 자연어로 적어주세요. 변경안을 먼저 보여드릴게요.</div>
+    <div id="aiEditForm" style="display:flex;flex-direction:column;gap:12px;margin-top:14px">
+      <textarea class="field-input" id="aiEditInput" rows="3" style="resize:vertical" placeholder="예: 2일차 저녁에 갈 만한 이자카야 추가하고, 3일차 첫 일정은 빼줘"></textarea>
+      <div class="ai-examples" id="aiExamples"></div>
+      <div class="error-banner" id="aiEditError" style="display:none"></div>
+      <button class="btn btn-primary" id="aiEditSubmit">변경안 받기</button>
+    </div>
+    <div id="aiEditLoading" style="display:none;text-align:center;padding:28px 0">
+      <div class="ai-spinner"></div>
+      <div id="aiEditPhrase" style="margin-top:14px;font-size:12.5px;color:var(--text-muted)">AI가 일정을 살펴보는 중...</div>
+    </div>
+  `);
+
+  const examples = ["오늘 일정에 카페 하나 추가해줘", "2일차를 좀 더 여유롭게 만들어줘", "마지막 날에 쇼핑 일정 넣어줘"];
+  el("aiExamples").innerHTML = examples.map((x) => `<button type="button" class="ex-chip">${x}</button>`).join("");
+  el("aiExamples").querySelectorAll(".ex-chip").forEach((b) => b.addEventListener("click", () => { el("aiEditInput").value = b.textContent; }));
+
+  el("aiEditSubmit").addEventListener("click", async () => {
+    const reqText = el("aiEditInput").value.trim();
+    const errBox = el("aiEditError");
+    if (!reqText) { errBox.style.display = ""; errBox.textContent = "바꾸고 싶은 내용을 입력해주세요."; return; }
+    errBox.style.display = "none";
+    el("aiEditForm").style.display = "none";
+    el("aiEditLoading").style.display = "";
+    try {
+      const t = A.tripState.trip;
+      const itinerary = A.tripState.items
+        .filter((i) => i.category !== "stay" && i.category !== "move")
+        .map((i) => ({ id: i.id, day: i.day_index, name: i.place_name, category: i.category, start_time: fmtTime(i.start_time), notes: i.notes || "" }));
+      const { operations } = await apiFetch("/api/itinerary/edit", {
+        method: "POST",
+        body: JSON.stringify({ city: t.city, country: t.country, days: daysCount(), request_text: reqText, itinerary })
+      });
+      if (!operations || operations.length === 0) {
+        el("aiEditLoading").style.display = "none";
+        el("aiEditForm").style.display = "";
+        errBox.style.display = ""; errBox.textContent = "적용할 만한 변경을 찾지 못했어요. 다르게 요청해보세요.";
+        return;
+      }
+      // 추가/수정 op의 장소 좌표를 resolve (AI 생성 흐름과 동일)
+      el("aiEditPhrase").textContent = "장소 위치를 확인하는 중...";
+      await loadGoogleMaps().catch(() => {});
+      let cityCenter = null;
+      try { cityCenter = await geocodeCity(`${t.city} ${t.country || ""}`); } catch (_) {}
+      for (const op of operations) {
+        if ((op.action === "add" || op.action === "update") && op.name && window.google && google.maps) {
+          const loc = await textSearchPlace(`${op.name} ${t.city}`, cityCenter);
+          if (loc) { op._lat = loc.lat; op._lng = loc.lng; op._address = loc.address; }
+        }
+      }
+      closeSheet();
+      openAiDiffSheet(operations, reqText);
+    } catch (err) {
+      el("aiEditLoading").style.display = "none";
+      el("aiEditForm").style.display = "";
+      errBox.style.display = ""; errBox.textContent = err.message;
+    }
+  });
+}
+
+function renderDiffCard(op, itemsById, idx) {
+  const catLabel = (k) => (CATEGORIES[k] ? CATEGORIES[k].emoji + " " + CATEGORIES[k].label : (k || ""));
+  const reason = op.reason ? `<div class="diff-reason">${escapeHtml(op.reason)}</div>` : "";
+  const check = `<input type="checkbox" class="diff-check" data-idx="${idx}" checked>`;
+  if (op.action === "add") {
+    const meta = [op.day ? "Day " + op.day : "", op.start_time || "", catLabel(op.category)].filter(Boolean).join(" · ");
+    return `<label class="diff-card diff-add">
+      ${check}
+      <span class="diff-badge diff-badge-add">＋ 추가</span>
+      <div class="diff-body"><div class="diff-name">${escapeHtml(op.name || "")}</div><div class="diff-meta">${escapeHtml(meta)}</div>${reason}</div>
+    </label>`;
+  }
+  if (op.action === "delete") {
+    const it = itemsById[op.target_id];
+    const name = it ? it.place_name : "(대상 항목을 찾지 못함)";
+    const meta = it ? "Day " + it.day_index + (fmtTime(it.start_time) ? " · " + fmtTime(it.start_time) : "") : "";
+    return `<label class="diff-card diff-del">
+      ${check}
+      <span class="diff-badge diff-badge-del">− 삭제</span>
+      <div class="diff-body"><div class="diff-name" style="text-decoration:line-through">${escapeHtml(name)}</div><div class="diff-meta">${escapeHtml(meta)}</div>${reason}</div>
+    </label>`;
+  }
+  // update
+  const it = itemsById[op.target_id] || {};
+  const afterName = op.name || it.place_name || "";
+  const beforeMeta = ["Day " + (it.day_index || "?"), fmtTime(it.start_time)].filter(Boolean).join(" · ");
+  const afterMeta = ["Day " + (op.day || it.day_index || "?"), op.start_time || fmtTime(it.start_time)].filter(Boolean).join(" · ");
+  return `<label class="diff-card diff-upd">
+    ${check}
+    <span class="diff-badge diff-badge-upd">✎ 수정</span>
+    <div class="diff-body">
+      <div class="diff-name">${escapeHtml(afterName)}</div>
+      <div class="diff-meta"><span style="text-decoration:line-through;color:var(--text-muted)">${escapeHtml(beforeMeta)}</span> → ${escapeHtml(afterMeta)}</div>
+      ${reason}
+    </div>
+  </label>`;
+}
+
+function openAiDiffSheet(operations, reqText) {
+  const itemsById = {};
+  A.tripState.items.forEach((i) => (itemsById[i.id] = i));
+  const cards = operations.map((op, i) => renderDiffCard(op, itemsById, i)).join("");
+  const sheet = openSheet(`
+    <div class="sheet-grab"></div>
+    <div class="sheet-title">변경안 미리보기</div>
+    <div class="sheet-desc">"${escapeHtml(reqText)}" · 적용할 항목만 체크하세요.</div>
+    <div class="diff-list">${cards}</div>
+    <div class="error-banner" id="aiDiffError" style="display:none;margin-top:10px"></div>
+    <div style="display:flex;gap:8px;margin-top:14px">
+      <button class="btn btn-outline" id="aiDiffCancel" style="flex:1;padding:14px">취소</button>
+      <button class="btn btn-primary" id="aiDiffApply" style="flex:2">적용하기 (${operations.length})</button>
+    </div>
+  `);
+
+  const selectedOps = () => [...sheet.querySelectorAll(".diff-check")]
+    .filter((c) => c.checked)
+    .map((c) => operations[Number(c.dataset.idx)]);
+  const updateApplyBtn = () => {
+    const n = selectedOps().length;
+    const btn = el("aiDiffApply");
+    btn.textContent = `적용하기 (${n})`;
+    btn.disabled = n === 0;
+  };
+  sheet.querySelectorAll(".diff-check").forEach((c) => c.addEventListener("change", updateApplyBtn));
+
+  el("aiDiffCancel").addEventListener("click", closeSheet);
+  el("aiDiffApply").addEventListener("click", async () => {
+    const ops = selectedOps();
+    if (!ops.length) return;
+    const btn = el("aiDiffApply");
+    btn.disabled = true; btn.textContent = "적용 중...";
+    try {
+      await applyAiOps(ops);
+      await refreshState();
+      closeSheet();
+      renderCurrentScreen();
+      showToast(`${ops.length}개 변경을 적용했어요`);
+    } catch (err) {
+      btn.disabled = false; updateApplyBtn();
+      const e = el("aiDiffError"); e.style.display = ""; e.textContent = err.message;
+    }
+  });
+}
+
+async function applyAiOps(operations) {
+  const itemsById = {};
+  A.tripState.items.forEach((i) => (itemsById[i.id] = i));
+  for (const op of operations) {
+    if (op.action === "delete") {
+      if (!op.target_id) continue;
+      await apiFetch(`/api/trips/${TRIP_CODE}/items/${op.target_id}`, { method: "DELETE" });
+    } else if (op.action === "add") {
+      const day = op.day || A.activeDay || 1;
+      const body = {
+        day_index: day, day_date: dayDate(day),
+        category: op.category || "tour", place_name: op.name || "새 장소",
+        address: op._address || "", lat: op._lat ?? null, lng: op._lng ?? null,
+        start_time: op.start_time || null, duration_minutes: op.duration_minutes || null,
+        notes: op.notes || ""
+      };
+      await apiFetch(`/api/trips/${TRIP_CODE}/items`, { method: "POST", body: JSON.stringify(body) });
+    } else if (op.action === "update") {
+      if (!op.target_id) continue;
+      const body = {};
+      if (op.name) { body.place_name = op.name; if (op._lat != null) { body.lat = op._lat; body.lng = op._lng; body.address = op._address || ""; } }
+      if (op.day) { body.day_index = op.day; body.day_date = dayDate(op.day); }
+      if (op.category) body.category = op.category;
+      if (op.start_time) body.start_time = op.start_time;
+      if (op.duration_minutes != null) body.duration_minutes = op.duration_minutes;
+      if (op.notes != null) body.notes = op.notes;
+      await apiFetch(`/api/trips/${TRIP_CODE}/items/${op.target_id}`, { method: "PUT", body: JSON.stringify(body) });
+    }
+  }
+}
+
+// ---------------- 여행 회고/기록 ----------------
+function renderRetroItem(it, dc) {
+  const cat = CATEGORIES[it.category] || CATEGORIES.tour;
+  const stars = [1, 2, 3, 4, 5].map((v) => `<span class="star ${it.rating >= v ? "on" : ""}" data-v="${v}">★</span>`).join("");
+  const visitedBadge = it.status === "visited" ? `<span class="badge" style="background:${dc.tint};color:${dc.base}">방문 ✓</span>` : "";
+  const memo = it.notes && it.notes.trim() ? `<div class="item-memo">📝 ${escapeHtml(it.notes.trim())}</div>` : "";
+  return `<div class="retro-item">
+    <div class="icon-tile" style="background:${dc.tint}">${cat.emoji}</div>
+    <div style="flex:1;min-width:0">
+      <div class="retro-name-row"><span class="retro-pname">${escapeHtml(it.place_name)}</span>${visitedBadge}</div>
+      <div class="retro-stars" data-id="${it.id}">${stars}</div>
+      ${memo}
+    </div>
+  </div>`;
+}
+
+function renderRetroScreen() {
+  const t = A.tripState.trip;
+  const range = fmtRange(t.start_date, t.end_date);
+  const items = A.tripState.items.filter((i) => i.category !== "stay" && i.category !== "move");
+  const visited = items.filter((i) => i.status === "visited");
+  const rated = items.filter((i) => i.rating);
+  const avg = rated.length ? rated.reduce((s, i) => s + i.rating, 0) / rated.length : 0;
+
+  const byDay = {};
+  items.forEach((i) => { (byDay[i.day_index] = byDay[i.day_index] || []).push(i); });
+  const dayBlocks = Object.keys(byDay).map(Number).sort((a, b) => a - b).map((d) => {
+    const dc = dayColor(d);
+    const rows = byDay[d].sort((a, b) => a.sort_order - b.sort_order).map((it) => renderRetroItem(it, dc)).join("");
+    return `<div class="retro-day"><div class="retro-day-title" style="color:${dc.base}">Day ${d} · ${fmtDate(dayDate(d))}</div>${rows}</div>`;
+  }).join("");
+
+  el("retroInner").innerHTML = `
+    <div class="retro-summary">
+      <div class="retro-trip-name">${escapeHtml(t.name)}</div>
+      <div class="retro-trip-sub">${range.label} · ${range.days}일</div>
+      <div class="retro-stats">
+        <div><div class="rs-num">${visited.length}<span>/${items.length}</span></div><div class="rs-label">방문</div></div>
+        <div><div class="rs-num">${avg ? avg.toFixed(1) : "–"}</div><div class="rs-label">평균 별점</div></div>
+        <div><div class="rs-num">${rated.length}</div><div class="rs-label">평가한 곳</div></div>
+      </div>
+    </div>
+
+    <div class="retro-map-wrap" id="retroMapWrap" style="display:none">
+      <div class="map-box" id="retroMapBox" style="height:200px;border-radius:var(--radius-card);overflow:hidden;position:relative"></div>
+    </div>
+
+    <div class="retro-section">
+      <div class="budget-section-title">여행 총평</div>
+      <textarea class="field-input" id="retroNoteInput" rows="3" style="resize:vertical" placeholder="이번 여행은 어땠나요? 한 마디 남겨보세요.">${escapeHtml(t.retro_note || "")}</textarea>
+      <button class="btn btn-outline" id="retroNoteSave" style="margin-top:8px;align-self:flex-start">총평 저장</button>
+    </div>
+
+    <div class="retro-section">
+      <div class="budget-section-title">장소별 회고 <span style="color:var(--text-muted);font-weight:500">(별을 눌러 평가)</span></div>
+      ${items.length ? dayBlocks : '<div class="empty-state">아직 일정이 없어요.</div>'}
+    </div>
+  `;
+
+  el("retroNoteSave").addEventListener("click", async () => {
+    const btn = el("retroNoteSave");
+    btn.disabled = true; btn.textContent = "저장 중...";
+    try {
+      await apiFetch(`/api/trips/${TRIP_CODE}`, {
+        method: "PUT",
+        body: JSON.stringify({ name: t.name, city: t.city, country: t.country, start_date: t.start_date, end_date: t.end_date, retro_note: el("retroNoteInput").value })
+      });
+      t.retro_note = el("retroNoteInput").value;
+      showToast("총평을 저장했어요");
+    } catch (err) { showToast(err.message); }
+    btn.disabled = false; btn.textContent = "총평 저장";
+  });
+
+  el("retroInner").querySelectorAll(".retro-stars").forEach((wrap) => {
+    wrap.querySelectorAll(".star").forEach((star) => {
+      star.addEventListener("click", () => setItemRating(wrap.dataset.id, Number(star.dataset.v)));
+    });
+  });
+
+  const mapItems = visited.filter((i) => i.lat != null && i.lng != null);
+  if (window.google && window.google.maps && mapItems.length) {
+    el("retroMapWrap").style.display = "";
+    attachMapTo(el("retroMapBox"));
+    clearMapOverlays();
+    const { bounds, any } = placeMarkers(mapItems, {});
+    if (any) A.map.fitBounds(bounds, 40);
+  }
+}
+
+async function setItemRating(itemId, value) {
+  const item = A.tripState.items.find((i) => i.id === itemId);
+  if (!item) return;
+  const prev = item.rating;
+  const next = prev === value ? null : value; // 같은 별을 다시 누르면 평가 해제
+  item.rating = next;
+  renderRetroScreen();
+  try {
+    await apiFetch(`/api/trips/${TRIP_CODE}/items/${itemId}`, { method: "PUT", body: JSON.stringify({ rating: next }) });
+  } catch (err) {
+    item.rating = prev;
+    renderRetroScreen();
+    showToast(err.message);
+  }
 }
 
 function escapeHtml(str) {

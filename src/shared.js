@@ -19,9 +19,32 @@ const CATEGORIES = {
   food: { emoji: "🍜", label: "맛집" },
   cafe: { emoji: "☕", label: "카페" },
   shop: { emoji: "🛍", label: "쇼핑" },
+  transit: { emoji: "🚕", label: "교통" },
+  lodging: { emoji: "🏨", label: "숙소" },
   stay: { emoji: "🏨", label: "숙소" },
   move: { emoji: "✈️", label: "이동" }
 };
+
+// 경비 화면 전용 지출 카테고리 (일정 카테고리와 별개)
+const EXPENSE_CATEGORIES = {
+  food: { emoji: "🍜", label: "식비" },
+  transport: { emoji: "🚕", label: "교통" },
+  lodging: { emoji: "🏨", label: "숙박" },
+  activity: { emoji: "🎟", label: "관광/입장" },
+  shopping: { emoji: "🛍", label: "쇼핑" },
+  etc: { emoji: "💳", label: "기타" }
+};
+
+const CURRENCIES = ["KRW", "JPY", "USD", "EUR", "THB", "VND", "TWD", "CNY", "GBP"];
+
+function fmtMoney(amount, currency) {
+  const n = Number(amount) || 0;
+  try {
+    return new Intl.NumberFormat("ko-KR", { style: "currency", currency: currency || "KRW", maximumFractionDigits: 0 }).format(n);
+  } catch (_) {
+    return n.toLocaleString("ko-KR") + " " + (currency || "");
+  }
+}
 
 function getClientId() {
   let id = localStorage.getItem("tf_client_id");
@@ -89,6 +112,55 @@ function attachPlaceAutocomplete(input, onPick) {
     };
     input.value = geo.name;
     onPick(geo);
+  });
+}
+
+// ---- Places 좌표 resolve (index.js AI 생성 + trip.js AI 수정 공용) ----
+let placesService = null;
+function getPlacesService() {
+  if (!placesService) {
+    const div = document.createElement("div");
+    document.body.appendChild(div);
+    placesService = new google.maps.places.PlacesService(div);
+  }
+  return placesService;
+}
+function geocodeCity(query) {
+  return new Promise((resolve) => {
+    new google.maps.Geocoder().geocode({ address: query }, (results, status) => {
+      if (status === "OK" && results && results[0]) {
+        resolve({ lat: results[0].geometry.location.lat(), lng: results[0].geometry.location.lng() });
+      } else {
+        resolve(null);
+      }
+    });
+  });
+}
+function haversineKm(a, b) {
+  const R = 6371, toRad = (d) => (d * Math.PI) / 180;
+  const dLat = toRad(b.lat - a.lat), dLng = toRad(b.lng - a.lng);
+  const x = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * Math.sin(dLng / 2) ** 2;
+  return R * 2 * Math.atan2(Math.sqrt(x), Math.sqrt(1 - x));
+}
+// cityCenter로 location bias를 줘도 구글 텍스트 검색은 "약한 힌트"일 뿐이라, 흔한 이름(카페 등)은
+// 엉뚱한 지역의 동명 장소로 잡힐 수 있다. 그래서 결과가 도시 중심에서 너무 멀면(120km) 버린다.
+function textSearchPlace(query, cityCenter) {
+  return new Promise((resolve) => {
+    const request = { query };
+    if (cityCenter) {
+      request.location = new google.maps.LatLng(cityCenter.lat, cityCenter.lng);
+      request.radius = 60000;
+    }
+    getPlacesService().textSearch(request, (results, status) => {
+      if (status === google.maps.places.PlacesServiceStatus.OK && results && results[0]) {
+        const r = results[0];
+        const loc = { lat: r.geometry.location.lat(), lng: r.geometry.location.lng() };
+        if (cityCenter && haversineKm(cityCenter, loc) > 120) return resolve(null);
+        resolve({ ...loc, address: r.formatted_address || "" });
+      } else {
+        resolve(null);
+      }
+    });
   });
 }
 
