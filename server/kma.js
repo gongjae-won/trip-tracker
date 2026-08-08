@@ -1,0 +1,159 @@
+// 기상청 API 허브(apihub.kma.go.kr) 연동. 국내 좌표의 일자별 날씨를 {date:{tmax,tmin,code}}로 돌려준다.
+// - 단기예보(getVilageFcst): 0~+2/3일, 위경도→격자(nx,ny), 상세.
+// - 중기예보(getMidTa/getMidLandFcst): +3~+10일, 지역코드(regId), 오전/오후.
+// KMA가 커버 못하는 날짜는 결과에서 빼고, 프론트가 Open-Meteo로 채운다.
+const AUTH_KEY = process.env.KMA_SERVICE_KEY;
+const HUB = "https://apihub.kma.go.kr/api/typ02/openApi";
+
+// 위경도 → 기상청 격자(nx,ny) : 기상청 제공 DFS/LCC 변환
+function toGrid(lat, lon) {
+  const RE = 6371.00877, GRID = 5.0, SLAT1 = 30.0, SLAT2 = 60.0, OLON = 126.0, OLAT = 38.0, XO = 43, YO = 136;
+  const D = Math.PI / 180;
+  const re = RE / GRID, slat1 = SLAT1 * D, slat2 = SLAT2 * D, olon = OLON * D, olat = OLAT * D;
+  let sn = Math.tan(Math.PI * 0.25 + slat2 * 0.5) / Math.tan(Math.PI * 0.25 + slat1 * 0.5);
+  sn = Math.log(Math.cos(slat1) / Math.cos(slat2)) / Math.log(sn);
+  let sf = Math.tan(Math.PI * 0.25 + slat1 * 0.5);
+  sf = (Math.pow(sf, sn) * Math.cos(slat1)) / sn;
+  let ro = Math.tan(Math.PI * 0.25 + olat * 0.5);
+  ro = (re * sf) / Math.pow(ro, sn);
+  let ra = Math.tan(Math.PI * 0.25 + lat * D * 0.5);
+  ra = (re * sf) / Math.pow(ra, sn);
+  let theta = lon * D - olon;
+  if (theta > Math.PI) theta -= 2 * Math.PI;
+  if (theta < -Math.PI) theta += 2 * Math.PI;
+  theta *= sn;
+  return { nx: Math.floor(ra * Math.sin(theta) + XO + 0.5), ny: Math.floor(ro - ra * Math.cos(theta) + YO + 0.5) };
+}
+
+// 중기예보 지역: 광역(육상 regId) + 대표도시(기온 regId). 위경도에서 가장 가까운 중심점으로 고른다.
+const MID_REGIONS = [
+  { name: "서울경기", lat: 37.55, lon: 127.0, land: "11B00000", temp: "11B10101" },
+  { name: "강원영서", lat: 37.55, lon: 127.9, land: "11D10000", temp: "11D10301" },
+  { name: "강원영동", lat: 37.75, lon: 128.9, land: "11D20000", temp: "11D20501" },
+  { name: "충북", lat: 36.8, lon: 127.7, land: "11C10000", temp: "11C10301" },
+  { name: "대전충남", lat: 36.5, lon: 126.9, land: "11C20000", temp: "11C20401" },
+  { name: "전북", lat: 35.8, lon: 127.1, land: "11F10000", temp: "11F10201" },
+  { name: "광주전남", lat: 34.9, lon: 126.9, land: "11F20000", temp: "11F20501" },
+  { name: "대구경북", lat: 36.0, lon: 128.6, land: "11H10000", temp: "11H10701" },
+  { name: "부산경남", lat: 35.3, lon: 128.7, land: "11H20000", temp: "11H20201" },
+  { name: "제주", lat: 33.4, lon: 126.5, land: "11G00000", temp: "11G00201" }
+];
+function midRegion(lat, lon) {
+  let best = MID_REGIONS[0], bd = Infinity;
+  for (const r of MID_REGIONS) {
+    const d = (r.lat - lat) ** 2 + (r.lon - lon) ** 2;
+    if (d < bd) { bd = d; best = r; }
+  }
+  return best;
+}
+
+const pad = (n) => String(n).padStart(2, "0");
+function kstNow() { return new Date(Date.now() + 9 * 3600 * 1000); }
+function ymd(d) { return `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}`; }
+function dateStrToKey(ymdStr) { return `${ymdStr.slice(0, 4)}-${ymdStr.slice(4, 6)}-${ymdStr.slice(6, 8)}`; }
+
+// 단기예보 최신 발표(base_date/base_time). 발표시각 후 10분 여유를 두고 직전 것을 고른다.
+function shortBase() {
+  const n = kstNow();
+  const times = [2, 5, 8, 11, 14, 17, 20, 23];
+  const mins = n.getUTCHours() * 60 + n.getUTCMinutes();
+  let base = null;
+  for (const h of times) if (mins >= h * 60 + 10) base = h;
+  if (base === null) { // 새벽 02:10 이전 → 전날 2300
+    const y = new Date(n.getTime() - 24 * 3600 * 1000);
+    return { base_date: ymd(y), base_time: "2300" };
+  }
+  return { base_date: ymd(n), base_time: pad(base) + "00" };
+}
+// 중기예보 최신 발표(tmFc): 06/18시. 그 전이면 직전 것.
+function midTmFc() {
+  const n = kstNow();
+  const mins = n.getUTCHours() * 60 + n.getUTCMinutes();
+  if (mins >= 18 * 60 + 10) return { fc: ymd(n) + "1800", date: ymd(n) };
+  if (mins >= 6 * 60 + 10) return { fc: ymd(n) + "0600", date: ymd(n) };
+  const y = new Date(n.getTime() - 24 * 3600 * 1000);
+  return { fc: ymd(y) + "1800", date: ymd(y) };
+}
+
+const SKY_CODE = { "1": 0, "3": 2, "4": 3 };            // 맑음/구름많음/흐림
+const PTY_CODE = { "1": 61, "2": 63, "3": 71, "4": 80 }; // 비/비눈/눈/소나기
+function midTextToCode(t) {
+  if (!t) return null;
+  if (t.includes("눈")) return 71;
+  if (t.includes("소나기")) return 80;
+  if (t.includes("비")) return 61;
+  if (t.includes("흐림")) return 3;
+  if (t.includes("구름많")) return 2;
+  if (t.includes("맑")) return 0;
+  return 3;
+}
+
+async function fetchJson(url) {
+  const r = await fetch(url);
+  const txt = await r.text();
+  try { return JSON.parse(txt); } catch (_) { return null; }
+}
+
+async function getKmaDaily(lat, lng, startKey, endKey) {
+  if (!AUTH_KEY) return {};
+  const result = {};
+  const grid = toGrid(lat, lng);
+
+  // 1) 단기예보
+  try {
+    const { base_date, base_time } = shortBase();
+    const url = `${HUB}/VilageFcstInfoService_2.0/getVilageFcst?authKey=${AUTH_KEY}&numOfRows=1000&pageNo=1&dataType=JSON&base_date=${base_date}&base_time=${base_time}&nx=${grid.nx}&ny=${grid.ny}`;
+    const j = await fetchJson(url);
+    const items = j?.response?.body?.items?.item || [];
+    const byDate = {};
+    for (const it of items) {
+      const d = it.fcstDate;
+      (byDate[d] = byDate[d] || { sky: {}, pty: {} });
+      if (it.category === "TMX") byDate[d].tmax = parseFloat(it.fcstValue);
+      else if (it.category === "TMN") byDate[d].tmin = parseFloat(it.fcstValue);
+      else if (it.category === "SKY") byDate[d].sky[it.fcstTime] = it.fcstValue;
+      else if (it.category === "PTY") byDate[d].pty[it.fcstTime] = it.fcstValue;
+    }
+    for (const [d, v] of Object.entries(byDate)) {
+      const key = dateStrToKey(d);
+      if (key < startKey || key > endKey) continue;
+      if (v.tmax == null && v.tmin == null) continue; // 오늘 지난 시간대는 TMX/TMN이 없을 수 있음
+      const daytimePty = ["0900", "1200", "1500", "1800"].map((t) => v.pty[t]).filter((x) => x && x !== "0");
+      const sky = v.sky["1500"] || v.sky["1200"] || v.sky["0900"] || "1";
+      const code = daytimePty.length ? (PTY_CODE[daytimePty[0]] ?? 61) : (SKY_CODE[sky] ?? 3);
+      result[key] = { tmax: v.tmax ?? null, tmin: v.tmin ?? null, code };
+    }
+  } catch (_) { /* 단기 실패 시 중기/Open-Meteo로 */ }
+
+  // 2) 중기예보(기온 + 육상) — 단기가 못 채운 날짜 대상
+  try {
+    const region = midRegion(lat, lng);
+    const { fc, date: fcDate } = midTmFc();
+    const fcBase = new Date(`${fcDate.slice(0, 4)}-${fcDate.slice(4, 6)}-${fcDate.slice(6, 8)}T00:00:00Z`);
+    const [ta, land] = await Promise.all([
+      fetchJson(`${HUB}/MidFcstInfoService/getMidTa?authKey=${AUTH_KEY}&numOfRows=10&pageNo=1&dataType=JSON&regId=${region.temp}&tmFc=${fc}`),
+      fetchJson(`${HUB}/MidFcstInfoService/getMidLandFcst?authKey=${AUTH_KEY}&numOfRows=10&pageNo=1&dataType=JSON&regId=${region.land}&tmFc=${fc}`)
+    ]);
+    const taItem = ta?.response?.body?.items?.item?.[0];
+    const landItem = land?.response?.body?.items?.item?.[0];
+
+    // 대상 날짜 순회
+    for (let t = new Date(startKey + "T00:00:00Z"); ymdKey(t) <= endKey; t.setUTCDate(t.getUTCDate() + 1)) {
+      const key = ymdKey(t);
+      if (result[key]) continue; // 단기가 이미 채움
+      const N = Math.round((t - fcBase) / 86400000); // 발표일로부터 며칠 후
+      if (N < 3 || N > 10) continue;
+      let tmax = taItem?.[`taMax${N}`];
+      let tmin = taItem?.[`taMin${N}`];
+      if (tmax == null && tmin == null) continue;
+      let wf = null;
+      if (landItem) wf = N <= 7 ? (landItem[`wf${N}Pm`] || landItem[`wf${N}Am`]) : landItem[`wf${N}`];
+      result[key] = { tmax: tmax != null ? Number(tmax) : null, tmin: tmin != null ? Number(tmin) : null, code: midTextToCode(wf) ?? 3 };
+    }
+  } catch (_) { /* 중기 실패 시 Open-Meteo로 */ }
+
+  return result;
+}
+function ymdKey(d) { return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`; }
+
+module.exports = { getKmaDaily, toGrid };

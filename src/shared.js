@@ -205,8 +205,12 @@ async function fetchWeatherRange(lat, lng, start, end) {
   }
 }
 function weatherLabel(w) {
-  if (!w || w.code == null) return "";
-  return `${weatherEmoji(w.code)} ${Math.round(w.tmax)}°/${Math.round(w.tmin)}°`;
+  if (!w) return "";
+  const emoji = w.code != null ? weatherEmoji(w.code) : "";
+  const hi = w.tmax != null ? `${Math.round(w.tmax)}°` : "";
+  const lo = w.tmin != null ? `${Math.round(w.tmin)}°` : "";
+  const temp = hi && lo ? `${hi}/${lo}` : (hi || lo);
+  return [emoji, temp].filter(Boolean).join(" ");
 }
 
 function loadGoogleMaps() {

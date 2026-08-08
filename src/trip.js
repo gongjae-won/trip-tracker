@@ -170,8 +170,19 @@ async function loadWeather() {
     const result = {};
     for (const g of Object.values(groups)) {
       const dates = g.dates.sort();
-      const w = await fetchWeatherRange(g.lat, g.lng, dates[0], dates[dates.length - 1]);
-      dates.forEach((date) => { if (w[date]) result[date] = w[date]; });
+      // 국내(위도 33~39, 경도 124~132)면 기상청 우선, 못 채운 날짜/해외는 Open-Meteo.
+      const domestic = g.lat >= 33 && g.lat <= 39 && g.lng >= 124 && g.lng <= 132;
+      if (domestic) {
+        try {
+          const { daily } = await apiFetch(`/api/weather/kma?lat=${g.lat}&lng=${g.lng}&start=${dates[0]}&end=${dates[dates.length - 1]}`);
+          dates.forEach((date) => { if (daily && daily[date]) result[date] = { ...daily[date], src: "kma" }; });
+        } catch (_) { /* 기상청 실패 시 아래 Open-Meteo로 */ }
+      }
+      const missing = dates.filter((date) => !result[date]);
+      if (missing.length) {
+        const w = await fetchWeatherRange(g.lat, g.lng, missing[0], missing[missing.length - 1]);
+        missing.forEach((date) => { if (w[date]) result[date] = { ...w[date], src: "om" }; });
+      }
     }
     A.weatherByDate = result;
     renderCurrentScreen();

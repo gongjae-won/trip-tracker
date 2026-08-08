@@ -4,6 +4,7 @@ const path = require("path");
 const crypto = require("crypto");
 const express = require("express");
 const { createClient } = require("@supabase/supabase-js");
+const { getKmaDaily } = require("./kma");
 
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
@@ -1082,6 +1083,25 @@ app.delete("/api/trips/:code/participants/:id", async (req, res) => {
   } catch (err) {
     console.error("[DELETE /api/trips/:code/participants/:id] 오류:", err.message);
     res.status(500).json({ error: err.message });
+  }
+});
+
+// 기상청(KMA) 국내 날씨. lat/lng/start/end(YYYY-MM-DD)로 일자별 {tmax,tmin,code} 반환.
+// 브라우저가 기상청 API 허브를 직접 못 부르므로(CORS/키 보호) 서버가 프록시한다.
+app.get("/api/weather/kma", async (req, res) => {
+  try {
+    const lat = parseFloat(req.query.lat);
+    const lng = parseFloat(req.query.lng);
+    const start = req.query.start;
+    const end = req.query.end;
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || !start || !end) {
+      return res.status(400).json({ error: "lat, lng, start, end는 필수입니다." });
+    }
+    const daily = await getKmaDaily(lat, lng, start, end);
+    res.json({ daily });
+  } catch (err) {
+    console.error("[GET /api/weather/kma] 오류:", err.message);
+    res.status(502).json({ error: err.message });
   }
 });
 
