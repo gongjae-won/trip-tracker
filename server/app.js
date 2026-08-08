@@ -4,7 +4,7 @@ const path = require("path");
 const crypto = require("crypto");
 const express = require("express");
 const { createClient } = require("@supabase/supabase-js");
-const { getKmaDaily } = require("./kma");
+const { getKmaDaily, getKmaHourly } = require("./kma");
 
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
@@ -1111,6 +1111,29 @@ app.get("/api/weather/kma", async (req, res) => {
     res.json({ daily });
   } catch (err) {
     console.error("[GET /api/weather/kma] 오류:", err.message);
+    res.status(502).json({ error: err.message });
+  }
+});
+
+// 기상청 '시간별' 날씨(단기예보, 특정 날짜). 단기 범위 밖이면 빈 배열(프론트가 Open-Meteo로 폴백).
+const kmaHourlyCache = new Map();
+app.get("/api/weather/kma-hourly", async (req, res) => {
+  try {
+    const lat = parseFloat(req.query.lat);
+    const lng = parseFloat(req.query.lng);
+    const date = req.query.date;
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || !date) {
+      return res.status(400).json({ error: "lat, lng, date는 필수입니다." });
+    }
+    const key = `${lat.toFixed(3)},${lng.toFixed(3)},${date}`;
+    const hit = kmaHourlyCache.get(key);
+    if (hit && Date.now() - hit.t < KMA_TTL) return res.json({ hourly: hit.hourly, cached: true });
+    const hourly = await getKmaHourly(lat, lng, date);
+    kmaHourlyCache.set(key, { t: Date.now(), hourly });
+    if (kmaHourlyCache.size > 500) kmaHourlyCache.delete(kmaHourlyCache.keys().next().value);
+    res.json({ hourly });
+  } catch (err) {
+    console.error("[GET /api/weather/kma-hourly] 오류:", err.message);
     res.status(502).json({ error: err.message });
   }
 });

@@ -212,23 +212,37 @@ function toggleHourly() {
   renderHourlyPanel();
 }
 
-// 시간별 날씨(Open-Meteo, 최대 16일). 특정 날짜·좌표를 lazy 로드+캐시.
+// 시간별 날씨. 국내 가까운 날(기상청 단기예보 0~+3일)은 기상청, 그 외/해외는 Open-Meteo.
+// 특정 날짜·좌표를 lazy 로드+캐시. 반환: { src:"kma"|"om", hours:[{hour,temp,code,pop}] }
 async function fetchHourly(lat, lng, date) {
   const key = `${date}_${lat.toFixed(2)}_${lng.toFixed(2)}`;
   if (A.hourlyCache[key]) return A.hourlyCache[key];
-  const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lng}` +
-    `&hourly=temperature_2m,weather_code,precipitation_probability&timezone=auto&start_date=${date}&end_date=${date}`;
-  const res = await fetch(url);
-  const j = await res.json();
-  const h = j.hourly;
-  const arr = (h && h.time ? h.time : []).map((t, i) => ({
-    hour: parseInt(t.slice(11, 13), 10),
-    temp: h.temperature_2m[i],
-    code: h.weather_code[i],
-    pop: h.precipitation_probability ? h.precipitation_probability[i] : null
-  }));
-  A.hourlyCache[key] = arr;
-  return arr;
+
+  const domestic = lat >= 33 && lat <= 39 && lng >= 124 && lng <= 132;
+  let hours = [];
+  let src = "om";
+  if (domestic) {
+    try {
+      const { hourly } = await apiFetch(`/api/weather/kma-hourly?lat=${lat}&lng=${lng}&date=${date}`);
+      if (hourly && hourly.length) { hours = hourly; src = "kma"; }
+    } catch (_) { /* 기상청 실패 시 Open-Meteo로 */ }
+  }
+  if (!hours.length) {
+    const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lng}` +
+      `&hourly=temperature_2m,weather_code,precipitation_probability&timezone=auto&start_date=${date}&end_date=${date}`;
+    const res = await fetch(url);
+    const h = (await res.json()).hourly;
+    hours = (h && h.time ? h.time : []).map((t, i) => ({
+      hour: parseInt(t.slice(11, 13), 10),
+      temp: h.temperature_2m[i],
+      code: h.weather_code[i],
+      pop: h.precipitation_probability ? h.precipitation_probability[i] : null
+    }));
+    src = "om";
+  }
+  const result = { src, hours };
+  A.hourlyCache[key] = result;
+  return result;
 }
 
 // 지도 박스 안쪽 하단에 시간별 날씨 스트립을 그린다(박스를 벗어나지 않음).
@@ -250,22 +264,25 @@ async function renderHourlyPanel() {
   panel.innerHTML = '<div class="wx-hourly-msg">시간별 예보 불러오는 중…</div>';
   box.appendChild(panel);
 
-  let hours = [];
-  try { hours = await fetchHourly(di.lat, di.lng, date); } catch (_) { hours = []; }
+  let data = { src: "om", hours: [] };
+  try { data = await fetchHourly(di.lat, di.lng, date); } catch (_) {}
   if (!A.weatherExpanded) { panel.remove(); return; } // 로딩 중 닫혔으면 취소
   if (!el("wxHourly")) return; // 화면 전환 등으로 사라졌으면 중단
 
-  if (!hours.length) {
+  if (!data.hours.length) {
     panel.innerHTML = '<div class="wx-hourly-msg">시간별 예보가 없어요</div>';
     return;
   }
-  panel.innerHTML = `<div class="wx-hourly-row">${hours.map((h) => `
-    <div class="wx-hour">
-      <div class="wx-h-time">${h.hour}시</div>
-      <div class="wx-h-emoji">${weatherEmoji(h.code)}</div>
-      <div class="wx-h-temp">${Math.round(h.temp)}°</div>
-      <div class="wx-h-pop">${h.pop != null ? h.pop + "%" : ""}</div>
-    </div>`).join("")}</div>`;
+  const srcLabel = data.src === "kma" ? "기상청" : "Open-Meteo";
+  panel.innerHTML = `
+    <div class="wx-hourly-row">${data.hours.map((h) => `
+      <div class="wx-hour">
+        <div class="wx-h-time">${h.hour}시</div>
+        <div class="wx-h-emoji">${weatherEmoji(h.code)}</div>
+        <div class="wx-h-temp">${Math.round(h.temp)}°</div>
+        <div class="wx-h-pop">${h.pop != null ? h.pop + "%" : ""}</div>
+      </div>`).join("")}</div>
+    <div class="wx-hourly-src">${srcLabel} 시간별</div>`;
 }
 
 async function refreshState() {

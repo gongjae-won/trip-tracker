@@ -176,4 +176,29 @@ async function getKmaDaily(lat, lng, startKey, endKey) {
 }
 function ymdKey(d) { return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`; }
 
-module.exports = { getKmaDaily, toGrid };
+// 기상청 단기예보의 '시간별' 날씨(특정 날짜). 단기 범위(0~+3일) 밖이면 빈 배열 → 프론트가 Open-Meteo로 폴백.
+async function getKmaHourly(lat, lng, dateKey) {
+  if (!AUTH_KEY && !GOV_KEY) return [];
+  const grid = toGrid(lat, lng);
+  const { base_date, base_time } = shortBase();
+  const j = await callKma("VilageFcstInfoService_2.0", "getVilageFcst", { numOfRows: 1200, pageNo: 1, dataType: "JSON", base_date, base_time, nx: grid.nx, ny: grid.ny });
+  const items = j?.response?.body?.items?.item || [];
+  const target = dateKey.replace(/-/g, ""); // YYYYMMDD
+  const byTime = {};
+  for (const it of items) {
+    if (it.fcstDate !== target) continue;
+    const t = it.fcstTime; // HHMM
+    (byTime[t] = byTime[t] || {});
+    if (it.category === "TMP") byTime[t].temp = parseFloat(it.fcstValue);
+    else if (it.category === "SKY") byTime[t].sky = it.fcstValue;
+    else if (it.category === "PTY") byTime[t].pty = it.fcstValue;
+    else if (it.category === "POP") byTime[t].pop = parseInt(it.fcstValue, 10);
+  }
+  return Object.keys(byTime).sort().map((t) => {
+    const v = byTime[t];
+    const code = (v.pty && v.pty !== "0") ? (PTY_CODE[v.pty] ?? 61) : (SKY_CODE[v.sky] ?? 3);
+    return { hour: parseInt(t.slice(0, 2), 10), temp: v.temp ?? null, code, pop: v.pop ?? null };
+  }).filter((x) => x.temp != null);
+}
+
+module.exports = { getKmaDaily, getKmaHourly, toGrid };
