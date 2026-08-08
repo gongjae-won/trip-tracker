@@ -167,24 +167,37 @@ async function loadWeather() {
       (groups[key] = groups[key] || { lat: coord.lat, lng: coord.lng, dates: [] }).dates.push(date);
     }
 
-    const result = {};
-    for (const g of Object.values(groups)) {
+    // 캐시(2시간) 즉시 표시 — 재접속/재렌더 시 바로 보이게 하고, 아래에서 최신값으로 갱신.
+    const cacheKey = `tf_wx_${TRIP_CODE}_${dayDate(1)}_${dayDate(days)}`;
+    try {
+      const cached = JSON.parse(localStorage.getItem(cacheKey) || "null");
+      if (cached && cached.data && Date.now() - cached.t < 2 * 3600 * 1000) {
+        A.weatherByDate = cached.data;
+        renderCurrentScreen();
+      }
+    } catch (_) {}
+
+    // 그룹 병렬 조회(속도 개선). 국내(위33~39,경124~132)면 기상청, 못 채운 날짜/해외는 Open-Meteo.
+    const partials = await Promise.all(Object.values(groups).map(async (g) => {
       const dates = g.dates.sort();
-      // 국내(위도 33~39, 경도 124~132)면 기상청 우선, 못 채운 날짜/해외는 Open-Meteo.
+      const out = {};
       const domestic = g.lat >= 33 && g.lat <= 39 && g.lng >= 124 && g.lng <= 132;
       if (domestic) {
         try {
           const { daily } = await apiFetch(`/api/weather/kma?lat=${g.lat}&lng=${g.lng}&start=${dates[0]}&end=${dates[dates.length - 1]}`);
-          dates.forEach((date) => { if (daily && daily[date]) result[date] = { ...daily[date], src: "kma" }; });
-        } catch (_) { /* 기상청 실패 시 아래 Open-Meteo로 */ }
+          dates.forEach((date) => { if (daily && daily[date]) out[date] = { ...daily[date], src: "kma" }; });
+        } catch (_) { /* 기상청 실패 시 Open-Meteo로 */ }
       }
-      const missing = dates.filter((date) => !result[date]);
+      const missing = dates.filter((date) => !out[date]);
       if (missing.length) {
         const w = await fetchWeatherRange(g.lat, g.lng, missing[0], missing[missing.length - 1]);
-        missing.forEach((date) => { if (w[date]) result[date] = { ...w[date], src: "om" }; });
+        missing.forEach((date) => { if (w[date]) out[date] = { ...w[date], src: "om" }; });
       }
-    }
+      return out;
+    }));
+    const result = Object.assign({}, ...partials);
     A.weatherByDate = result;
+    try { localStorage.setItem(cacheKey, JSON.stringify({ t: Date.now(), data: result })); } catch (_) {}
     renderCurrentScreen();
   } catch (_) { /* 날씨는 부가 기능이라 실패해도 무시 */ }
 }

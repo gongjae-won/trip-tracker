@@ -111,64 +111,68 @@ async function callKma(service, op, params) {
   return last;
 }
 
+// 단기예보 파싱 → {date:{tmax,tmin,code}}
+async function fetchShort(grid, startKey, endKey) {
+  const out = {};
+  const { base_date, base_time } = shortBase();
+  const j = await callKma("VilageFcstInfoService_2.0", "getVilageFcst", { numOfRows: 1000, pageNo: 1, dataType: "JSON", base_date, base_time, nx: grid.nx, ny: grid.ny });
+  const items = j?.response?.body?.items?.item || [];
+  const byDate = {};
+  for (const it of items) {
+    const d = it.fcstDate;
+    (byDate[d] = byDate[d] || { sky: {}, pty: {} });
+    if (it.category === "TMX") byDate[d].tmax = parseFloat(it.fcstValue);
+    else if (it.category === "TMN") byDate[d].tmin = parseFloat(it.fcstValue);
+    else if (it.category === "SKY") byDate[d].sky[it.fcstTime] = it.fcstValue;
+    else if (it.category === "PTY") byDate[d].pty[it.fcstTime] = it.fcstValue;
+  }
+  for (const [d, v] of Object.entries(byDate)) {
+    const key = dateStrToKey(d);
+    if (key < startKey || key > endKey) continue;
+    if (v.tmax == null && v.tmin == null) continue; // 오늘 지난 시간대는 TMX/TMN이 없을 수 있음
+    const daytimePty = ["0900", "1200", "1500", "1800"].map((t) => v.pty[t]).filter((x) => x && x !== "0");
+    const sky = v.sky["1500"] || v.sky["1200"] || v.sky["0900"] || "1";
+    const code = daytimePty.length ? (PTY_CODE[daytimePty[0]] ?? 61) : (SKY_CODE[sky] ?? 3);
+    out[key] = { tmax: v.tmax ?? null, tmin: v.tmin ?? null, code };
+  }
+  return out;
+}
+
+// 중기예보(기온+육상) 파싱 → {date:{tmax,tmin,code}} (+3~+10일)
+async function fetchMid(region, startKey, endKey) {
+  const out = {};
+  const { fc, date: fcDate } = midTmFc();
+  const fcBase = new Date(`${fcDate.slice(0, 4)}-${fcDate.slice(4, 6)}-${fcDate.slice(6, 8)}T00:00:00Z`);
+  const [ta, land] = await Promise.all([
+    callKma("MidFcstInfoService", "getMidTa", { numOfRows: 10, pageNo: 1, dataType: "JSON", regId: region.temp, tmFc: fc }),
+    callKma("MidFcstInfoService", "getMidLandFcst", { numOfRows: 10, pageNo: 1, dataType: "JSON", regId: region.land, tmFc: fc })
+  ]);
+  const taItem = ta?.response?.body?.items?.item?.[0];
+  const landItem = land?.response?.body?.items?.item?.[0];
+  for (let t = new Date(startKey + "T00:00:00Z"); ymdKey(t) <= endKey; t.setUTCDate(t.getUTCDate() + 1)) {
+    const key = ymdKey(t);
+    const N = Math.round((t - fcBase) / 86400000); // 발표일로부터 며칠 후
+    if (N < 3 || N > 10) continue;
+    const tmax = taItem?.[`taMax${N}`];
+    const tmin = taItem?.[`taMin${N}`];
+    if (tmax == null && tmin == null) continue;
+    let wf = null;
+    if (landItem) wf = N <= 7 ? (landItem[`wf${N}Pm`] || landItem[`wf${N}Am`]) : landItem[`wf${N}`];
+    out[key] = { tmax: tmax != null ? Number(tmax) : null, tmin: tmin != null ? Number(tmin) : null, code: midTextToCode(wf) ?? 3 };
+  }
+  return out;
+}
+
 async function getKmaDaily(lat, lng, startKey, endKey) {
   if (!AUTH_KEY && !GOV_KEY) return {};
-  const result = {};
   const grid = toGrid(lat, lng);
-
-  // 1) 단기예보
-  try {
-    const { base_date, base_time } = shortBase();
-    const j = await callKma("VilageFcstInfoService_2.0", "getVilageFcst", { numOfRows: 1000, pageNo: 1, dataType: "JSON", base_date, base_time, nx: grid.nx, ny: grid.ny });
-    const items = j?.response?.body?.items?.item || [];
-    const byDate = {};
-    for (const it of items) {
-      const d = it.fcstDate;
-      (byDate[d] = byDate[d] || { sky: {}, pty: {} });
-      if (it.category === "TMX") byDate[d].tmax = parseFloat(it.fcstValue);
-      else if (it.category === "TMN") byDate[d].tmin = parseFloat(it.fcstValue);
-      else if (it.category === "SKY") byDate[d].sky[it.fcstTime] = it.fcstValue;
-      else if (it.category === "PTY") byDate[d].pty[it.fcstTime] = it.fcstValue;
-    }
-    for (const [d, v] of Object.entries(byDate)) {
-      const key = dateStrToKey(d);
-      if (key < startKey || key > endKey) continue;
-      if (v.tmax == null && v.tmin == null) continue; // 오늘 지난 시간대는 TMX/TMN이 없을 수 있음
-      const daytimePty = ["0900", "1200", "1500", "1800"].map((t) => v.pty[t]).filter((x) => x && x !== "0");
-      const sky = v.sky["1500"] || v.sky["1200"] || v.sky["0900"] || "1";
-      const code = daytimePty.length ? (PTY_CODE[daytimePty[0]] ?? 61) : (SKY_CODE[sky] ?? 3);
-      result[key] = { tmax: v.tmax ?? null, tmin: v.tmin ?? null, code };
-    }
-  } catch (_) { /* 단기 실패 시 중기/Open-Meteo로 */ }
-
-  // 2) 중기예보(기온 + 육상) — 단기가 못 채운 날짜 대상
-  try {
-    const region = midRegion(lat, lng);
-    const { fc, date: fcDate } = midTmFc();
-    const fcBase = new Date(`${fcDate.slice(0, 4)}-${fcDate.slice(4, 6)}-${fcDate.slice(6, 8)}T00:00:00Z`);
-    const [ta, land] = await Promise.all([
-      callKma("MidFcstInfoService", "getMidTa", { numOfRows: 10, pageNo: 1, dataType: "JSON", regId: region.temp, tmFc: fc }),
-      callKma("MidFcstInfoService", "getMidLandFcst", { numOfRows: 10, pageNo: 1, dataType: "JSON", regId: region.land, tmFc: fc })
-    ]);
-    const taItem = ta?.response?.body?.items?.item?.[0];
-    const landItem = land?.response?.body?.items?.item?.[0];
-
-    // 대상 날짜 순회
-    for (let t = new Date(startKey + "T00:00:00Z"); ymdKey(t) <= endKey; t.setUTCDate(t.getUTCDate() + 1)) {
-      const key = ymdKey(t);
-      if (result[key]) continue; // 단기가 이미 채움
-      const N = Math.round((t - fcBase) / 86400000); // 발표일로부터 며칠 후
-      if (N < 3 || N > 10) continue;
-      let tmax = taItem?.[`taMax${N}`];
-      let tmin = taItem?.[`taMin${N}`];
-      if (tmax == null && tmin == null) continue;
-      let wf = null;
-      if (landItem) wf = N <= 7 ? (landItem[`wf${N}Pm`] || landItem[`wf${N}Am`]) : landItem[`wf${N}`];
-      result[key] = { tmax: tmax != null ? Number(tmax) : null, tmin: tmin != null ? Number(tmin) : null, code: midTextToCode(wf) ?? 3 };
-    }
-  } catch (_) { /* 중기 실패 시 Open-Meteo로 */ }
-
-  return result;
+  const region = midRegion(lat, lng);
+  // 단기·중기를 병렬로 호출(속도 개선). 겹치는 날짜는 격자 정밀한 단기예보가 우선.
+  const [shortRes, midRes] = await Promise.all([
+    fetchShort(grid, startKey, endKey).catch(() => ({})),
+    fetchMid(region, startKey, endKey).catch(() => ({}))
+  ]);
+  return { ...midRes, ...shortRes };
 }
 function ymdKey(d) { return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`; }
 

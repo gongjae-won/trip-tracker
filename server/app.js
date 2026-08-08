@@ -1088,6 +1088,9 @@ app.delete("/api/trips/:code/participants/:id", async (req, res) => {
 
 // 기상청(KMA) 국내 날씨. lat/lng/start/end(YYYY-MM-DD)로 일자별 {tmax,tmin,code} 반환.
 // 브라우저가 기상청 API 허브를 직접 못 부르므로(CORS/키 보호) 서버가 프록시한다.
+// 예보는 자주 안 바뀌므로 좌표·기간별로 30분 메모리 캐시(속도/할당량 개선).
+const kmaCache = new Map(); // key -> { t, daily }
+const KMA_TTL = 30 * 60 * 1000;
 app.get("/api/weather/kma", async (req, res) => {
   try {
     const lat = parseFloat(req.query.lat);
@@ -1097,7 +1100,14 @@ app.get("/api/weather/kma", async (req, res) => {
     if (!Number.isFinite(lat) || !Number.isFinite(lng) || !start || !end) {
       return res.status(400).json({ error: "lat, lng, start, end는 필수입니다." });
     }
+    const key = `${lat.toFixed(3)},${lng.toFixed(3)},${start},${end}`;
+    const hit = kmaCache.get(key);
+    if (hit && Date.now() - hit.t < KMA_TTL) {
+      return res.json({ daily: hit.daily, cached: true });
+    }
     const daily = await getKmaDaily(lat, lng, start, end);
+    kmaCache.set(key, { t: Date.now(), daily });
+    if (kmaCache.size > 500) kmaCache.delete(kmaCache.keys().next().value); // 간단한 상한
     res.json({ daily });
   } catch (err) {
     console.error("[GET /api/weather/kma] 오류:", err.message);
