@@ -221,7 +221,8 @@ function loadGoogleMaps() {
     if (!key) return reject(new Error("GOOGLE_MAPS_API_KEY가 설정되지 않았습니다 (config.js 확인)"));
     window.__gmapsCallback = () => resolve(window.google.maps);
     const script = document.createElement("script");
-    script.src = `https://maps.googleapis.com/maps/api/js?key=${key}&libraries=places&language=ko&region=KR&callback=__gmapsCallback`;
+    // loading=async: 구글 권장 파라미터. 지도 라이브러리 부트스트랩이 메인스레드를 덜 막게 한다.
+    script.src = `https://maps.googleapis.com/maps/api/js?key=${key}&libraries=places&language=ko&region=KR&loading=async&callback=__gmapsCallback`;
     script.onerror = () => reject(new Error("Google Maps 스크립트 로드 실패"));
     document.head.appendChild(script);
   });
