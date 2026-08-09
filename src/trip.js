@@ -14,7 +14,8 @@ const A = {
   selectedItemId: null,
   weatherByDate: null, // { 'YYYY-MM-DD': {code,tmax,tmin} }
   weatherExpanded: false, // 일별 날씨 박스 클릭 시 시간별 펼침 여부
-  hourlyCache: {} // { 'date_lat_lng': [{time,temp,code,pop}] }
+  hourlyCache: {}, // { 'date_lat_lng': [{time,temp,code,pop}] }
+  mapGen: 0 // 지도 렌더 세대. 늦게 도착한 Directions 응답을 버리는 데 쓴다(아래 drawRoute 참고)
 };
 
 const el = (id) => document.getElementById(id);
@@ -353,6 +354,7 @@ function bindTabBar() {
   });
 }
 function showScreen(screen) {
+  if (A.screen === "map" && screen !== "map") closeMiniCard(); // 지도를 떠날 땐 열어둔 장소 카드도 닫는다
   A.screen = screen;
   el("screenEdit").style.display = screen === "edit" ? "flex" : "none";
   el("screenMap").style.display = screen === "map" ? "flex" : "none";
@@ -399,7 +401,10 @@ function attachMapTo(container) {
   container.appendChild(A.mapDiv);
   google.maps.event.trigger(A.map, "resize");
 }
+// 지도 위 오버레이(핀/경로)를 전부 걷어낸다. 세대 번호를 올려서, 아직 응답을 기다리는 중이던
+// Directions 요청이 나중에 돌아와도 이미 지워진 화면에 덧그리지 않게 한다.
 function clearMapOverlays() {
+  A.mapGen++;
   A.mapMarkers.forEach((m) => m.setMap(null));
   A.mapMarkers = [];
   A.mapRenderers.forEach((r) => r.setMap(null));
@@ -450,41 +455,60 @@ function placeMarkers(items, opts = {}) {
   });
   return { bounds, any };
 }
+// Directions API는 한 요청이 담을 수 있는 지점 수에 한도가 있다(경유지 23 + 출발/도착 = 25지점).
+// 일정이 많은 날은 이 한도를 넘겨 요청이 통째로 실패하고 하루 경로 전체가 직선으로 떨어졌다.
+// 그래서 지점을 겹치게 잘라 여러 번 요청한 뒤 이어붙인다(겹치는 1지점이 구간을 매끄럽게 잇는다).
+const ROUTE_MAX_POINTS = 25;
+function chunkRoutePoints(pts) {
+  if (pts.length <= ROUTE_MAX_POINTS) return [pts];
+  const chunks = [];
+  for (let i = 0; i < pts.length - 1; i += ROUTE_MAX_POINTS - 1) {
+    chunks.push(pts.slice(i, i + ROUTE_MAX_POINTS));
+  }
+  return chunks;
+}
+
 async function drawRoute(items, color, opts = {}) {
   const pts = items.filter((i) => i.lat != null && i.lng != null);
   if (pts.length < 2) return null;
+  // 이 렌더의 세대를 기억해둔다. Directions 응답은 수백 ms 뒤에 오는데, 그 사이 사용자가 일차를
+  // 바꾸면 clearMapOverlays가 세대를 올린다. 그때 그리면 이전 일차 경로가 새 화면에 남는다.
+  const gen = A.mapGen;
   try {
     const ds = new google.maps.DirectionsService();
-    const dr = new google.maps.DirectionsRenderer({
-      map: A.map,
-      suppressMarkers: true,
-      polylineOptions: { strokeColor: color, strokeWeight: 3.5, strokeOpacity: opts.opacity || 0.95 }
-    });
-    const waypoints = pts.slice(1, -1).map((p) => ({ location: { lat: p.lat, lng: p.lng }, stopover: true }));
-    const result = await ds.route({
-      origin: { lat: pts[0].lat, lng: pts[0].lng },
-      destination: { lat: pts[pts.length - 1].lat, lng: pts[pts.length - 1].lng },
-      waypoints,
+    const results = await Promise.all(chunkRoutePoints(pts).map((chunk) => ds.route({
+      origin: { lat: chunk[0].lat, lng: chunk[0].lng },
+      destination: { lat: chunk[chunk.length - 1].lat, lng: chunk[chunk.length - 1].lng },
+      waypoints: chunk.slice(1, -1).map((p) => ({ location: { lat: p.lat, lng: p.lng }, stopover: true })),
       travelMode: google.maps.TravelMode.DRIVING
-    });
-    dr.setDirections(result);
-    A.mapRenderers.push(dr);
-    if (opts.withLabels) {
-      const legs = result.routes[0].legs;
-      legs.forEach((leg) => {
-        const mid = leg.steps[Math.floor(leg.steps.length / 2)]?.start_location || leg.start_location;
-        const label = new google.maps.Marker({
-          position: mid,
-          map: A.map,
-          icon: { url: "data:image/svg+xml;charset=UTF-8," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"></svg>"'), scaledSize: new google.maps.Size(1, 1) },
-          label: { text: `차 ${leg.duration.text.replace("분", "분").replace(" ", "")}`, color: "#6E6754", fontSize: "10px", fontWeight: "700", className: "seg-label" }
-        });
-        A.mapMarkers.push(label);
+    })));
+    if (gen !== A.mapGen) return null; // 기다리는 사이 화면이 바뀌었다 → 그리지 않고 버림
+
+    results.forEach((result) => {
+      const dr = new google.maps.DirectionsRenderer({
+        map: A.map,
+        suppressMarkers: true,
+        polylineOptions: { strokeColor: color, strokeWeight: 3.5, strokeOpacity: opts.opacity || 0.95 }
       });
-    }
-    return result;
+      dr.setDirections(result);
+      A.mapRenderers.push(dr);
+      if (opts.withLabels) {
+        result.routes[0].legs.forEach((leg) => {
+          const mid = leg.steps[Math.floor(leg.steps.length / 2)]?.start_location || leg.start_location;
+          const label = new google.maps.Marker({
+            position: mid,
+            map: A.map,
+            icon: { url: "data:image/svg+xml;charset=UTF-8," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"></svg>"'), scaledSize: new google.maps.Size(1, 1) },
+            label: { text: `차 ${leg.duration.text.replace("분", "분").replace(" ", "")}`, color: "#6E6754", fontSize: "10px", fontWeight: "700", className: "seg-label" }
+          });
+          A.mapMarkers.push(label);
+        });
+      }
+    });
+    return results[0];
   } catch (err) {
     console.warn("[drawRoute] Directions 실패, 직선으로 대체:", err.message);
+    if (gen !== A.mapGen) return null;
     const line = new google.maps.Polyline({ path: pts.map((p) => ({ lat: p.lat, lng: p.lng })), strokeColor: color, strokeWeight: 3, strokeOpacity: opts.opacity || 0.9, map: A.map });
     A.mapRenderers.push(line);
     return null;
@@ -548,7 +572,11 @@ function bindResizeHandle() {
     applyMapBoxHeight();
     if (A.map) google.maps.event.trigger(A.map, "resize");
   });
-  handle.addEventListener("pointerup", () => { dragging = false; });
+  // pointerup만 듣던 시절엔 전화·알림 등으로 포인터가 취소되면(pointercancel) dragging이 true로 남아,
+  // 이후 손가락이 핸들 위를 지나기만 해도 지도 높이가 멋대로 따라오는 상태가 됐다.
+  const endDrag = () => { dragging = false; };
+  handle.addEventListener("pointerup", endDrag);
+  handle.addEventListener("pointercancel", endDrag);
 }
 
 function renderEditScreen() {
@@ -710,6 +738,7 @@ function bindCardDrag(card) {
 function renderMapScreen() {
   attachMapTo(el("mapFullBox"));
   clearMapOverlays();
+  closeMiniCard(); // 필터를 바꾸거나 화면에 다시 들어왔을 때 이전 장소 카드가 남지 않게
 
   const chips = el("mapFilterChips");
   chips.innerHTML = "";
@@ -750,10 +779,14 @@ function renderMapScreen() {
   if (any) A.map.fitBounds(bounds, 50);
 }
 
+function closeMiniCard() {
+  document.querySelector(".mini-card")?.remove();
+  A.selectedItemId = null;
+}
+
 function showMiniCard(item) {
+  closeMiniCard();
   A.selectedItemId = item.id;
-  const existing = document.querySelector(".mini-card");
-  if (existing) existing.remove();
   const dc = dayColor(item.day_index);
   const cat = CATEGORIES[item.category] || CATEGORIES.tour;
   const stMap = {
@@ -778,7 +811,7 @@ function showMiniCard(item) {
     </div>
     <button class="close">✕</button>
   `;
-  card.querySelector(".close").addEventListener("click", () => card.remove());
+  card.querySelector(".close").addEventListener("click", closeMiniCard);
   el("mapFullBox").appendChild(card);
 }
 
@@ -1443,6 +1476,7 @@ function openPlaceFormSheet({ mode, dayIndex, item, added = false }) {
       <div>
         <div class="field-label">장소</div>
         <input class="field-input" id="placePlaceInput" placeholder="장소명 검색" value="${isEdit ? escapeHtml(item.place_name) : ""}">
+        <div class="field-hint" id="placePinHint"></div>
       </div>
       <div style="display:flex;gap:10px">
         <div style="flex:1">
@@ -1477,7 +1511,28 @@ function openPlaceFormSheet({ mode, dayIndex, item, added = false }) {
     ? { name: item.place_name, address: item.address || "", lat: item.lat, lng: item.lng }
     : { name: "", address: "", lat: null, lng: null };
   const input = el("placePlaceInput");
-  input.addEventListener("input", () => { picked.name = input.value; });
+  const hint = el("placePinHint");
+
+  // 좌표가 붙은 장소명. 입력값이 여기서 벗어나면 좌표는 더 이상 그 이름의 것이 아니다.
+  let pinnedName = picked.lat != null ? picked.name : "";
+
+  function renderPinHint() {
+    const hasPin = picked.lat != null;
+    hint.textContent = hasPin ? "📍 지도 위치가 지정됐어요" : "검색 목록에서 골라야 지도에 표시돼요";
+    hint.classList.toggle("ok", hasPin);
+  }
+  renderPinHint();
+
+  // 수정 시트에서 이름만 손으로 고쳐도 좌표는 이전 장소 것이 그대로 남아, 저장하면 핀이 엉뚱한 곳에
+  // 찍혔다. 그래서 입력값이 '좌표가 붙은 이름'과 달라지는 순간 좌표를 버린다(이름만 저장 = 핀 없음).
+  input.addEventListener("input", () => {
+    picked.name = input.value;
+    if (picked.lat != null && input.value.trim() !== pinnedName.trim()) {
+      picked.address = ""; picked.lat = null; picked.lng = null;
+      pinnedName = "";
+    }
+    renderPinHint();
+  });
 
   if (window.google && window.google.maps && google.maps.places) {
     const ac = new google.maps.places.Autocomplete(input, { fields: ["name", "formatted_address", "geometry"] });
@@ -1490,7 +1545,9 @@ function openPlaceFormSheet({ mode, dayIndex, item, added = false }) {
         lat: place.geometry.location.lat(),
         lng: place.geometry.location.lng()
       };
+      pinnedName = picked.name; // input.value 대입보다 먼저 — 뒤따르는 input 이벤트가 좌표를 버리지 않게
       input.value = picked.name;
+      renderPinHint();
     });
   }
 

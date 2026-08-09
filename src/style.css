@@ -87,6 +87,9 @@ a:hover { color: #2F5FB8; text-decoration: underline; }
 .field-label { font-size: 12.5px; font-weight: 700; color: var(--text-secondary); margin-bottom: 8px; }
 .field-input { width: 100%; max-width: 100%; min-width: 0; background: #fff; border: 1px solid var(--border); border-radius: 14px; padding: 13px 16px; font-size: 13px; color: var(--text-primary); outline: none; }
 .field-input:focus { border-color: var(--day-1); }
+/* 장소 입력 아래 안내 — 목록에서 골라 좌표가 잡혔는지(.ok) 그냥 타이핑만 했는지 알려준다. */
+.field-hint { font-size: 11.5px; color: var(--text-muted); margin-top: 6px; }
+.field-hint.ok { color: var(--day-3); font-weight: 600; }
 /* iOS 사파리에서 input[type=time]/[type=number] 같은 네이티브 컨트롤은 최소 폭이 커서, flex 자식이
    min-width:0 없이는 안 줄어들어 나란히 놓인 두 필드가 겹친다. 시트 안의 모든 flex 자식을 줄어들게 한다. */
 .sheet [style*="flex:"] { min-width: 0; }
