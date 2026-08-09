@@ -41,6 +41,11 @@ function makeJoinCode(len = 6) {
   return out;
 }
 
+// 읽기전용 링크용 토큰. join_code와 달리 추측 불가하도록 길고 무작위로 만든다(URL-safe).
+function makeReadToken() {
+  return crypto.randomBytes(16).toString("hex");
+}
+
 // 마스터 비밀번호 해시(scrypt). 형식: "scrypt$<saltHex>$<hashHex>".
 function hashPassword(pw) {
   const salt = crypto.randomBytes(16).toString("hex");
@@ -59,11 +64,58 @@ function verifyPassword(pw, stored) {
 }
 // 클라이언트로 트립을 내보내기 전에 비밀번호 해시를 제거한다(민감정보 노출 방지).
 // master_name/master_client_id는 UI 표시/권한 판별에 필요하므로 남긴다.
-function sanitizeTrip(trip) {
+// forRead=true(읽기전용 조회)면 join_code까지 제거한다 — 읽기전용 링크로 들어온 사람이 참여코드를
+// 알아내 편집 API를 호출하지 못하게 하는 게 이 기능의 핵심이다.
+function sanitizeTrip(trip, { forRead = false } = {}) {
   if (!trip) return trip;
   const { master_password_hash, ...safe } = trip;
   safe.has_master_password = !!master_password_hash;
+  if (forRead) {
+    delete safe.join_code;
+    delete safe.read_token;
+    delete safe.master_client_id;
+  }
   return safe;
+}
+
+// ---- 간단한 인메모리 레이트 리미터 (슬라이딩 윈도우) ----
+// 마스터 비밀번호가 4자리 숫자 같은 짧은 값이면 온라인 브루트포스에 노출된다. scrypt가 회당 ~0.85초로
+// 느리긴 하지만, 그것만으로는 부족해서 실패 시도 횟수 자체를 막는다. 서버가 상시구동(Railway)이라
+// 프로세스 메모리에 카운터를 둔다 — 재시작하면 초기화되지만 이 용도엔 충분하다. 성공하면 리셋한다.
+const rateBuckets = new Map(); // key -> number[] (실패 시각 타임스탬프들)
+function rateLimit(key, { max, windowMs }) {
+  const now = Date.now();
+  const hits = (rateBuckets.get(key) || []).filter((t) => now - t < windowMs);
+  if (hits.length >= max) {
+    const retryAfter = Math.ceil((windowMs - (now - hits[0])) / 1000);
+    return { limited: true, retryAfter };
+  }
+  return { limited: false };
+}
+function rateAddFailure(key, windowMs) {
+  const now = Date.now();
+  const hits = (rateBuckets.get(key) || []).filter((t) => now - t < windowMs);
+  hits.push(now);
+  rateBuckets.set(key, hits);
+}
+function rateReset(key) {
+  rateBuckets.delete(key);
+}
+// 버킷이 무한정 쌓이지 않게 주기적으로 오래된 것 청소(가장 긴 윈도우=15분 기준).
+setInterval(() => {
+  const now = Date.now();
+  for (const [key, hits] of rateBuckets) {
+    const live = hits.filter((t) => now - t < 15 * 60 * 1000);
+    if (live.length) rateBuckets.set(key, live);
+    else rateBuckets.delete(key);
+  }
+}, 5 * 60 * 1000).unref();
+
+function clientIp(req) {
+  // Railway 등 프록시 뒤에서는 x-forwarded-for의 첫 IP가 실제 클라이언트. 없으면 소켓 주소.
+  const xff = req.headers["x-forwarded-for"];
+  if (xff) return String(xff).split(",")[0].trim();
+  return req.socket?.remoteAddress || "unknown";
 }
 
 async function findTripByCode(code) {
@@ -76,7 +128,7 @@ async function findTripByCode(code) {
   return data;
 }
 
-async function loadTripState(trip) {
+async function loadTripState(trip, { forRead = false } = {}) {
   const [{ data: participants, error: pErr }, { data: items, error: iErr }, { data: expenses, error: eErr }] = await Promise.all([
     supabase.from("participants").select("*").eq("trip_id", trip.id).order("created_at"),
     supabase
@@ -120,7 +172,7 @@ async function loadTripState(trip) {
   }
 
   return {
-    trip: sanitizeTrip(trip),
+    trip: sanitizeTrip(trip, { forRead }),
     participants,
     items: items.map((it) => ({ ...it, checkins: checkinsByItem.get(it.id) || [] })),
     expenses: expenses || []
@@ -567,6 +619,7 @@ app.post("/api/trips", async (req, res) => {
           accommodation: accommodation || { mode: "none" },
           style: style || {},
           join_code,
+          read_token: makeReadToken(),
           master_client_id: creator_client_id,
           master_name: creator_name,
           master_password_hash: master_password && String(master_password).trim() ? hashPassword(String(master_password).trim()) : null
@@ -590,6 +643,26 @@ app.post("/api/trips", async (req, res) => {
     res.status(201).json({ trip: sanitizeTrip(trip), participant });
   } catch (err) {
     console.error("[POST /api/trips] 오류:", err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 읽기전용 토큰으로 트립 상태 조회. join_code를 노출하지 않아(sanitizeTrip forRead) 이 링크를 받은
+// 사람은 편집 API를 호출할 수 없다. 쓰기 라우트는 전부 join_code(코드) 기반이라 자연히 막힌다.
+// 주의: 경로 세그먼트 수가 달라 "/api/trips/:code"와 겹치지 않는다(먼저/나중 등록 무관).
+app.get("/api/trips/ro/:token", async (req, res) => {
+  try {
+    const { data: trip, error } = await supabase
+      .from("trips")
+      .select("*")
+      .eq("read_token", req.params.token)
+      .maybeSingle();
+    if (error) throw error;
+    if (!trip) return res.status(404).json({ error: "유효하지 않은 읽기 전용 링크입니다." });
+    const state = await loadTripState(trip, { forRead: true });
+    res.json(state);
+  } catch (err) {
+    console.error("[GET /api/trips/ro/:token] 오류:", err.message);
     res.status(500).json({ error: err.message });
   }
 });
@@ -1003,9 +1076,21 @@ app.post("/api/trips/:code/master-login", async (req, res) => {
     if (!trip.master_password_hash) {
       return res.status(400).json({ error: "이 여행에는 마스터 비밀번호가 설정되어 있지 않습니다." });
     }
+
+    // 브루트포스 방어: (IP+트립)당 15분에 10회 실패까지. 넘으면 비번 검사 전에 429로 막는다.
+    const rlKey = `mlogin:${clientIp(req)}:${trip.id}`;
+    const rlWindow = 15 * 60 * 1000;
+    const rl = rateLimit(rlKey, { max: 10, windowMs: rlWindow });
+    if (rl.limited) {
+      res.setHeader("Retry-After", String(rl.retryAfter));
+      return res.status(429).json({ error: `로그인 시도가 너무 많습니다. ${Math.ceil(rl.retryAfter / 60)}분 후에 다시 시도해주세요.` });
+    }
+
     if (!verifyPassword(password, trip.master_password_hash)) {
+      rateAddFailure(rlKey, rlWindow);
       return res.status(401).json({ error: "마스터 비밀번호가 올바르지 않습니다." });
     }
+    rateReset(rlKey); // 성공하면 실패 카운터 리셋
 
     // 현재 기기를 참여자로 보장(없으면 등록). 이름은 입력값 → 마스터 이름 순으로 사용.
     const useName = (name && name.trim()) || trip.master_name || "마스터";

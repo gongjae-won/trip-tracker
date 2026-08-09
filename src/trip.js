@@ -1,6 +1,11 @@
 const qs = new URLSearchParams(window.location.search);
 const TRIP_CODE = (qs.get("code") || "").toUpperCase();
-const READ_ONLY = qs.get("ro") === "1"; // 읽기 전용 공유 보기(참여/편집 없이 열람만)
+// 읽기전용 진입은 두 가지: 새 방식은 참여코드를 노출하지 않는 read_token(?rt=...), 옛 방식은
+// ?code=...&ro=1(하위호환, 코드가 노출됨). rt가 있으면 참여코드가 없으므로 항상 읽기전용이다.
+const READ_TOKEN = qs.get("rt") || "";
+const READ_ONLY = !!READ_TOKEN || qs.get("ro") === "1";
+// 상태 조회 경로: 읽기전용 토큰이면 join_code를 안 쓰는 ro 엔드포인트, 아니면 코드 기반.
+const STATE_PATH = READ_TOKEN ? `/api/trips/ro/${READ_TOKEN}` : `/api/trips/${TRIP_CODE}`;
 
 const A = {
   screen: "edit",
@@ -64,12 +69,12 @@ function currentDayIndex() {
 
 // ---------------- 부트 ----------------
 async function boot() {
-  if (!TRIP_CODE) {
+  if (!TRIP_CODE && !READ_TOKEN) {
     el("loadingState").textContent = "참여 코드가 없어요. 링크를 다시 확인해주세요.";
     return;
   }
   try {
-    A.tripState = await apiFetch(`/api/trips/${TRIP_CODE}`);
+    A.tripState = await apiFetch(STATE_PATH);
   } catch (err) {
     el("loadingState").style.display = "none";
     el("errorState").style.display = "";
@@ -171,7 +176,8 @@ async function loadWeather() {
     }
 
     // 캐시(2시간) 즉시 표시 — 재접속/재렌더 시 바로 보이게 하고, 아래에서 최신값으로 갱신.
-    const cacheKey = `tf_wx_${TRIP_CODE}_${dayDate(1)}_${dayDate(days)}`;
+    // 읽기전용(rt) 모드에선 TRIP_CODE가 비어 있으니 토큰을 식별자로 써서 트립별 캐시를 분리한다.
+    const cacheKey = `tf_wx_${TRIP_CODE || READ_TOKEN}_${dayDate(1)}_${dayDate(days)}`;
     try {
       const cached = JSON.parse(localStorage.getItem(cacheKey) || "null");
       if (cached && cached.data && Date.now() - cached.t < 2 * 3600 * 1000) {
@@ -287,7 +293,7 @@ async function renderHourlyPanel() {
 }
 
 async function refreshState() {
-  A.tripState = await apiFetch(`/api/trips/${TRIP_CODE}`);
+  A.tripState = await apiFetch(STATE_PATH);
   _lastSig = stateSignature(A.tripState);
 }
 
@@ -324,7 +330,7 @@ async function pollOnce() {
   if (el("sheetRoot").innerHTML.trim() !== "") return;      // 시트(폼)가 열려 있으면 건드리지 않음
   if (document.querySelector(".item-card.dragging")) return; // 드래그 중이면 건드리지 않음
   try {
-    const fresh = await apiFetch(`/api/trips/${TRIP_CODE}`);
+    const fresh = await apiFetch(STATE_PATH);
     const sig = stateSignature(fresh);
     if (sig !== _lastSig) {
       _lastSig = sig;
@@ -1032,7 +1038,12 @@ function openInviteSheet() {
     }
   });
 
-  const roLink = `${link}&ro=1`;
+  // 읽기전용 링크는 참여코드가 아니라 read_token만 담는다(코드 노출 없이 서버가 쓰기를 막는다).
+  // 토큰이 없는 옛 트립은 하위호환으로 기존 ?code&ro=1 방식으로 떨어진다.
+  const roToken = A.tripState.trip.read_token;
+  const roLink = roToken
+    ? `${window.location.origin}${window.location.pathname}?rt=${roToken}`
+    : `${link}&ro=1`;
   el("copyRoLinkBtn").addEventListener("click", async () => {
     try {
       await navigator.clipboard.writeText(roLink);
