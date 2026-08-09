@@ -500,9 +500,49 @@ function chunkRoutePoints(pts) {
   return chunks;
 }
 
+// Directions 결과 캐시. 예전엔 일차를 전환하거나 지도 필터를 바꿀 때마다(이미 본 날이어도) 같은 경로를
+// 매번 Directions API로 다시 받아, 경로선이 네트워크 왕복 뒤에야 그려지고 API 비용도 들었다. 좌표
+// 시퀀스를 키로 결과를 캐시해 재방문은 즉시 그린다. 일정이 편집/재정렬되면 좌표가 바뀌어 키가 달라지므로
+// 자동으로 캐시 미스가 나 stale 걱정이 없다(travelMode는 DRIVING 고정이라 키에서 생략).
+const _routeCache = new Map();
+const ROUTE_CACHE_MAX = 60;
+function routeCacheKey(pts) {
+  return pts.map((p) => p.lat.toFixed(5) + "," + p.lng.toFixed(5)).join(";");
+}
+// 캐시됐거나 방금 받은 Directions 결과들을 지도에 그린다(경로선 + 선택적 구간 시간 라벨).
+function renderRouteResults(results, color, opts) {
+  results.forEach((result) => {
+    const dr = new google.maps.DirectionsRenderer({
+      map: A.map,
+      suppressMarkers: true,
+      polylineOptions: { strokeColor: color, strokeWeight: 3.5, strokeOpacity: opts.opacity || 0.95 }
+    });
+    dr.setDirections(result);
+    A.mapRenderers.push(dr);
+    if (opts.withLabels) {
+      result.routes[0].legs.forEach((leg) => {
+        const mid = leg.steps[Math.floor(leg.steps.length / 2)]?.start_location || leg.start_location;
+        const label = new google.maps.Marker({
+          position: mid,
+          map: A.map,
+          icon: { url: "data:image/svg+xml;charset=UTF-8," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"></svg>"'), scaledSize: new google.maps.Size(1, 1) },
+          label: { text: `차 ${leg.duration.text.replace("분", "분").replace(" ", "")}`, color: "#6E6754", fontSize: "10px", fontWeight: "700", className: "seg-label" }
+        });
+        A.mapMarkers.push(label);
+      });
+    }
+  });
+}
+
 async function drawRoute(items, color, opts = {}) {
   const pts = items.filter((i) => i.lat != null && i.lng != null);
   if (pts.length < 2) return null;
+
+  // 캐시 히트: 네트워크 없이 즉시 그린다(동기 실행이라 세대 경쟁 없음).
+  const key = routeCacheKey(pts);
+  const cached = _routeCache.get(key);
+  if (cached) { renderRouteResults(cached, color, opts); return cached[0]; }
+
   // 이 렌더의 세대를 기억해둔다. Directions 응답은 수백 ms 뒤에 오는데, 그 사이 사용자가 일차를
   // 바꾸면 clearMapOverlays가 세대를 올린다. 그때 그리면 이전 일차 경로가 새 화면에 남는다.
   const gen = A.mapGen;
@@ -514,29 +554,12 @@ async function drawRoute(items, color, opts = {}) {
       waypoints: chunk.slice(1, -1).map((p) => ({ location: { lat: p.lat, lng: p.lng }, stopover: true })),
       travelMode: google.maps.TravelMode.DRIVING
     })));
+    // 결과는 화면과 무관하게 캐시해둔다(세대가 바뀌었어도 다음 방문에 재사용 가능).
+    _routeCache.set(key, results);
+    if (_routeCache.size > ROUTE_CACHE_MAX) _routeCache.delete(_routeCache.keys().next().value);
     if (gen !== A.mapGen) return null; // 기다리는 사이 화면이 바뀌었다 → 그리지 않고 버림
 
-    results.forEach((result) => {
-      const dr = new google.maps.DirectionsRenderer({
-        map: A.map,
-        suppressMarkers: true,
-        polylineOptions: { strokeColor: color, strokeWeight: 3.5, strokeOpacity: opts.opacity || 0.95 }
-      });
-      dr.setDirections(result);
-      A.mapRenderers.push(dr);
-      if (opts.withLabels) {
-        result.routes[0].legs.forEach((leg) => {
-          const mid = leg.steps[Math.floor(leg.steps.length / 2)]?.start_location || leg.start_location;
-          const label = new google.maps.Marker({
-            position: mid,
-            map: A.map,
-            icon: { url: "data:image/svg+xml;charset=UTF-8," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"></svg>"'), scaledSize: new google.maps.Size(1, 1) },
-            label: { text: `차 ${leg.duration.text.replace("분", "분").replace(" ", "")}`, color: "#6E6754", fontSize: "10px", fontWeight: "700", className: "seg-label" }
-          });
-          A.mapMarkers.push(label);
-        });
-      }
-    });
+    renderRouteResults(results, color, opts);
     return results[0];
   } catch (err) {
     console.warn("[drawRoute] Directions 실패, 직선으로 대체:", err.message);

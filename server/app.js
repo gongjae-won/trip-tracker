@@ -3,6 +3,7 @@ require("dotenv").config();
 const path = require("path");
 const crypto = require("crypto");
 const express = require("express");
+const compression = require("compression");
 const { createClient } = require("@supabase/supabase-js");
 const { getKmaDaily, getKmaHourly } = require("./kma");
 
@@ -318,6 +319,10 @@ async function syncFlightAndStayItems(trip) {
 const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || "*";
 
 const app = express();
+// 상태 조회(GET /api/trips/...)가 트립이 클수록 10~20KB대 JSON이라, gzip으로 압축해 전송량을 줄인다.
+// 폴링(5s~30s 간격)마다 반복되는 요청이라 누적 효과가 있다. compression은 Content-Type/크기 기준으로
+// 알아서 압축 대상을 고르므로(이미 압축된 이미지 등은 건너뜀) 안전하게 전역에 걸 수 있다.
+app.use(compression());
 app.use((req, res, next) => {
   res.setHeader("Access-Control-Allow-Origin", ALLOWED_ORIGIN);
   res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
