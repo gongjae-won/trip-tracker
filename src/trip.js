@@ -299,13 +299,23 @@ async function renderHourlyPanel() {
 async function refreshState() {
   A.tripState = await apiFetch(STATE_PATH);
   _lastSig = stateSignature(A.tripState);
+  resetPollBackoff(); // 방금 내가 편집했으니 한동안 자주 확인해 동행자 반응을 빨리 반영
 }
 
 // ---------------- 실시간 동기화(스마트 폴링) ----------------
 // 동행자가 편집하면 새로고침 없이 반영되도록 화면이 떠 있을 때 주기적으로 최신 상태를 받아온다.
 // 편집 중(시트 열림/드래그)이거나 변경이 없으면 화면을 건드리지 않는다.
+//
+// idle 백오프: 타이머는 항상 5초마다 고정으로 '틱'하되(타이머를 재조정하지 않아 동시성 버그가 없다),
+// 변경이 계속 없으면 건너뛰는 틱 수(_pollSkip)를 늘려 실제 조회 간격을 5s→최대 30s로 벌린다.
+// 변경 감지·탭 복귀·로컬 편집이 있으면 즉시 매 틱(5s)으로 복귀한다. 이렇게 하면 아무도 안 만지는
+// 화면이 계속 열려 있을 때의 백그라운드 네트워크/배터리 부담이 크게 준다(체감 반응성은 유지).
+const POLL_TICK_MS = 5000;
+const POLL_MAX_BACKOFF = 5; // 최대 5틱 건너뜀 → 최대 (1+5)*5s = 30s 간격
 let _pollTimer = null;
 let _lastSig = "";
+let _pollSkip = 0;     // 이번 틱을 포함해 앞으로 건너뛸 틱 수
+let _pollBackoff = 0;  // 연속 '무변경' 횟수(다음 스킵 길이)
 function stateSignature(s) {
   if (!s) return "";
   try {
@@ -317,17 +327,25 @@ function stateSignature(s) {
     });
   } catch (_) { return ""; }
 }
+function resetPollBackoff() {
+  _pollSkip = 0; _pollBackoff = 0; // 다음 틱부터 다시 매번 조회
+}
 function startPolling() {
   stopPolling();
   _lastSig = stateSignature(A.tripState);
-  _pollTimer = setInterval(pollOnce, 5000);
+  resetPollBackoff();
+  _pollTimer = setInterval(pollTick, POLL_TICK_MS);
   document.addEventListener("visibilitychange", onVisibility);
 }
 function stopPolling() {
   if (_pollTimer) { clearInterval(_pollTimer); _pollTimer = null; }
 }
 function onVisibility() {
-  if (!document.hidden) pollOnce(); // 앱으로 돌아오면 즉시 한 번 동기화
+  if (!document.hidden) { resetPollBackoff(); pollOnce(); } // 돌아오면 즉시 동기화 + 자주 확인 복귀
+}
+function pollTick() {
+  if (_pollSkip > 0) { _pollSkip--; return; } // 백오프 중인 틱은 조회 없이 건너뜀
+  pollOnce();
 }
 async function pollOnce() {
   if (document.hidden) return;
@@ -339,8 +357,12 @@ async function pollOnce() {
     if (sig !== _lastSig) {
       _lastSig = sig;
       A.tripState = fresh; // activeDay 등 내 화면 상태는 유지, 데이터만 교체
+      resetPollBackoff();  // 변경이 있었으니 한동안 다시 자주 확인
       renderHeader();
       renderCurrentScreen();
+    } else {
+      _pollBackoff = Math.min(_pollBackoff + 1, POLL_MAX_BACKOFF);
+      _pollSkip = _pollBackoff; // 다음 조회까지 이만큼의 틱을 건너뜀
     }
   } catch (_) { /* 일시적 네트워크 오류는 무시하고 다음 주기에 재시도 */ }
 }
