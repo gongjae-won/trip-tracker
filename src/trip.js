@@ -73,6 +73,10 @@ async function boot() {
     el("loadingState").textContent = "참여 코드가 없어요. 링크를 다시 확인해주세요.";
     return;
   }
+  // Google Maps 스크립트(~1.3MB)는 트립 데이터와 무관하다. 예전엔 상태 조회를 끝낸 뒤(enterApp)에야
+  // 내려받기 시작해 '상태→지도'가 직렬이었는데, 여기서 미리 발사해 상태 조회와 병렬로 받는다.
+  // loadGoogleMaps는 멱등(캐시된 프로미스)이라 enterApp에서 다시 호출해도 같은 로드를 공유한다.
+  loadGoogleMaps().catch(() => {});
   try {
     A.tripState = await apiFetch(STATE_PATH);
   } catch (err) {
