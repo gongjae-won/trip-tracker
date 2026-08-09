@@ -4,6 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>TripFlow · 여행 일정 관리</title>
+<!-- 백엔드(Railway)와 지도/폰트 호스트에 TLS를 미리 데워둔다(첫 요청 지연 감소). -->
+<link rel="preconnect" href="https://trip-tracker-server-production-0bbe.up.railway.app" crossorigin>
+<link rel="preconnect" href="https://maps.googleapis.com">
+<link rel="preconnect" href="https://maps.gstatic.com" crossorigin>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="style.css">
 <link rel="manifest" href="manifest.webmanifest">
 <meta name="theme-color" content="#6C9BE8">

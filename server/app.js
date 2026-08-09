@@ -129,11 +129,14 @@ async function findTripByCode(code) {
 }
 
 async function loadTripState(trip, { forRead = false } = {}) {
+  // 예전엔 items를 먼저 받고 그 id들로 checkins를 2차 조회했다(순차 왕복 2단계). Railway(싱가포르)↔
+  // Supabase(서울) 왕복이 매 단계 지연이라, checkins를 items 쿼리에 중첩(embed)해 한 번에 받아온다.
+  // 이제 participants/items(+checkins)/expenses 세 쿼리가 전부 병렬 1단계로 끝난다.
   const [{ data: participants, error: pErr }, { data: items, error: iErr }, { data: expenses, error: eErr }] = await Promise.all([
     supabase.from("participants").select("*").eq("trip_id", trip.id).order("created_at"),
     supabase
       .from("itinerary_items")
-      .select("*")
+      .select("*, checkins(checked_in_at, participants(id, name, color))")
       .eq("trip_id", trip.id)
       .order("day_index")
       .order("sort_order"),
@@ -148,33 +151,21 @@ async function loadTripState(trip, { forRead = false } = {}) {
   if (iErr) throw iErr;
   if (eErr) throw eErr;
 
-  const itemIds = items.map((it) => it.id);
-  let checkins = [];
-  if (itemIds.length > 0) {
-    const { data, error } = await supabase
-      .from("checkins")
-      .select("item_id, checked_in_at, participants(id, name, color)")
-      .in("item_id", itemIds);
-    if (error) throw error;
-    checkins = data;
-  }
-
-  const checkinsByItem = new Map();
-  for (const c of checkins) {
-    const list = checkinsByItem.get(c.item_id) || [];
-    list.push({
+  // 중첩돼 온 checkins를 프론트가 기대하는 평평한 형태로 변환한다.
+  const mapItem = ({ checkins, ...it }) => ({
+    ...it,
+    checkins: (checkins || []).map((c) => ({
       participantId: c.participants.id,
       name: c.participants.name,
       color: c.participants.color,
       checkedInAt: c.checked_in_at
-    });
-    checkinsByItem.set(c.item_id, list);
-  }
+    }))
+  });
 
   return {
     trip: sanitizeTrip(trip, { forRead }),
     participants,
-    items: items.map((it) => ({ ...it, checkins: checkinsByItem.get(it.id) || [] })),
+    items: items.map(mapItem),
     expenses: expenses || []
   };
 }
