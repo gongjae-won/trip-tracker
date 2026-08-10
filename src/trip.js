@@ -272,7 +272,18 @@ async function renderHourlyPanel() {
   const panel = document.createElement("div");
   panel.id = "wxHourly";
   panel.className = "wx-hourly pop-in";
-  panel.innerHTML = '<div class="wx-hourly-msg">시간별 예보 불러오는 중…</div>';
+  // 닫기(✕) 버튼은 본문(innerHTML) 교체와 무관하게 유지되도록 별도 요소로 둔다.
+  const closeBtn = document.createElement("button");
+  closeBtn.className = "wx-hourly-close";
+  closeBtn.type = "button";
+  closeBtn.setAttribute("aria-label", "시간별 예보 닫기");
+  closeBtn.textContent = "✕";
+  closeBtn.addEventListener("click", (e) => { e.stopPropagation(); toggleHourly(); });
+  const body = document.createElement("div");
+  body.className = "wx-hourly-body";
+  body.innerHTML = '<div class="wx-hourly-msg">시간별 예보 불러오는 중…</div>';
+  panel.appendChild(closeBtn);
+  panel.appendChild(body);
   box.appendChild(panel);
 
   let data = { src: "om", hours: [] };
@@ -281,11 +292,11 @@ async function renderHourlyPanel() {
   if (!el("wxHourly")) return; // 화면 전환 등으로 사라졌으면 중단
 
   if (!data.hours.length) {
-    panel.innerHTML = '<div class="wx-hourly-msg">시간별 예보가 없어요</div>';
+    body.innerHTML = '<div class="wx-hourly-msg">시간별 예보가 없어요</div>';
     return;
   }
   const srcLabel = data.src === "kma" ? "기상청" : "Open-Meteo";
-  panel.innerHTML = `
+  body.innerHTML = `
     <div class="wx-hourly-row">${data.hours.map((h) => `
       <div class="wx-hour">
         <div class="wx-h-time">${h.hour}시</div>
@@ -442,7 +453,10 @@ function clearMapOverlays() {
   A.mapRenderers.forEach((r) => r.setMap(null));
   A.mapRenderers = [];
 }
-function pinIconUrl({ color, text, shape }) {
+// 비행기 인포그래픽(벡터 path). ✈ 유니코드 글자는 iOS 등에서 컬러 이모지로 표시돼
+// 톤이 튀므로, 숙소 ⌂처럼 단색 벡터 도형으로 직접 그린다. 중심(13,13) 기준 약 18px로 배치.
+const PLANE_PATH = 'M22 16v-2l-8-5V3.5c0-.83-.67-1.5-1.5-1.5S11 2.67 11 3.5V9l-8 5v2l8-2.5V19l-2 1.5V22l3.5-1 3.5 1v-1.5L14 19v-5.5l8 2.5z';
+function pinIconUrl({ color, text, shape, icon, iconColor }) {
   let shapeSvg;
   let fg = "#fff";
   if (shape === "stay") {
@@ -456,12 +470,16 @@ function pinIconUrl({ color, text, shape }) {
   } else {
     shapeSvg = `<circle cx="13" cy="13" r="13" fill="${color}"/>`;
   }
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="30" height="30" viewBox="0 0 26 26">${shapeSvg}<text x="13" y="17" text-anchor="middle" font-family="Arial,sans-serif" font-size="10.5" font-weight="800" fill="${fg}">${text}</text></svg>`;
+  const inner = icon === "plane"
+    ? `<path transform="translate(3.64 3.64) scale(0.78)" fill="${iconColor || fg}" d="${PLANE_PATH}"/>`
+    : `<text x="13" y="17" text-anchor="middle" font-family="Arial,sans-serif" font-size="10.5" font-weight="800" fill="${fg}">${text}</text>`;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="30" height="30" viewBox="0 0 26 26">${shapeSvg}${inner}</svg>`;
   return "data:image/svg+xml;charset=UTF-8," + encodeURIComponent(svg);
 }
 function iconForItem(item, orderNum) {
   const color = dayColor(item.day_index).base;
   if (item.category === "stay") return pinIconUrl({ color, text: "⌂", shape: "stay" });
+  if (item.category === "move") return pinIconUrl({ color: "#B7B1A2", shape: "stay", icon: "plane", iconColor: "#4B4637" });
   if (item.is_added) return pinIconUrl({ color, text: "✦", shape: "added" });
   if (item.status === "visited") return pinIconUrl({ color, text: "✓", shape: "visited" });
   if (item.status === "skipped") return pinIconUrl({ color: "#CFCBC2", text: String(orderNum), shape: "visited" });

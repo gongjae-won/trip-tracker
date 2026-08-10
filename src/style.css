@@ -199,7 +199,9 @@ a:hover { color: #2F5FB8; text-decoration: underline; }
 .wx-toggle { cursor: pointer; white-space: nowrap; user-select: none; }
 .wx-caret { font-size: 8px; margin-left: 3px; vertical-align: middle; opacity: .65; }
 .wx-hourly { position: absolute; left: 8px; right: 8px; bottom: 8px; z-index: 4; background: rgba(255,255,255,.96); border-radius: 12px; box-shadow: 0 2px 12px rgba(40,40,60,.2); padding: 8px; max-height: calc(100% - 54px); overflow: hidden; }
-.wx-hourly-row { display: flex; gap: 6px; overflow-x: auto; -webkit-overflow-scrolling: touch; padding-bottom: 2px; }
+.wx-hourly-close { position: absolute; top: 5px; right: 5px; z-index: 5; width: 22px; height: 22px; padding: 0; border: none; border-radius: 50%; background: rgba(75,70,55,.10); color: var(--text-muted); font-size: 12px; line-height: 22px; text-align: center; cursor: pointer; }
+.wx-hourly-close:hover { background: rgba(75,70,55,.18); color: var(--text-primary); }
+.wx-hourly-row { display: flex; gap: 6px; overflow-x: auto; -webkit-overflow-scrolling: touch; padding-bottom: 2px; padding-right: 24px; }
 .wx-hour { flex: 0 0 auto; width: 46px; text-align: center; padding: 4px 2px; border-radius: 8px; background: var(--surface-soft); }
 .wx-h-time { font-size: 10px; color: var(--text-muted); font-weight: 700; }
 .wx-h-emoji { font-size: 15px; line-height: 1.3; }
