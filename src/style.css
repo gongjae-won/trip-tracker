@@ -182,6 +182,7 @@ a:hover { color: #2F5FB8; text-decoration: underline; }
 .item-card { display: flex; align-items: center; gap: 10px; background: #fff; border: 1px solid var(--border); border-radius: var(--radius-card); padding: 11px 12px; box-shadow: var(--shadow-card); }
 .item-card.dragging { opacity: .96; box-shadow: 0 10px 28px rgba(30,28,22,.22); cursor: grabbing; pointer-events: none; }
 .item-card .handle { color: var(--handle); font-size: 13px; cursor: grab; line-height: 1; letter-spacing: -1px; touch-action: none; }
+.item-card.no-drag .handle { visibility: hidden; pointer-events: none; }
 .item-card-placeholder { border: 1.5px dashed var(--border); border-radius: var(--radius-card); background: var(--surface-soft); }
 .item-card .icon-tile { width: 36px; height: 36px; border-radius: var(--radius-tile); display: flex; align-items: center; justify-content: center; font-size: 17px; flex-shrink: 0; }
 .item-card .body { flex: 1; min-width: 0; }

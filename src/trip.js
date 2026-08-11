@@ -701,8 +701,12 @@ function renderDayTabs(container, activeDay, onPick) {
 function renderItemCard(item, orderNum) {
   const dc = dayColor(item.day_index);
   const cat = CATEGORIES[item.category] || CATEGORIES.tour;
+  // 숙소(stay)·항공편(move)은 여행 설정이 sort_order를 고정값(-1000/-900/500/1000)으로 관리하는
+  // '자동' 항목이라 사용자가 드래그로 순서를 바꾸면 안 된다(바꾸면 고정값이 일반값으로 덮여쓰여
+  // 일반 항목과 sort_order가 겹치고, 서버 정렬이 불안정해져 순서가 깜빡인다).
+  const autoManaged = item.category === "stay" || item.category === "move";
   const card = document.createElement("div");
-  card.className = "item-card";
+  card.className = "item-card" + (autoManaged ? " no-drag" : "");
   card.id = "card-" + item.id;
   card.dataset.id = item.id;
   const metaParts = [fmtTime(item.start_time), fmtDuration(item.duration_minutes), cat.label].filter(Boolean);
@@ -727,7 +731,7 @@ function renderItemCard(item, orderNum) {
     e.stopPropagation();
     openItemActionSheet(item);
   });
-  bindCardDrag(card);
+  if (!autoManaged) bindCardDrag(card);
   return card;
 }
 
@@ -775,7 +779,16 @@ function bindCardDrag(card) {
     card.style.width = "";
     card.style.zIndex = "";
 
-    const ids = Array.from(list.querySelectorAll(".item-card")).map((c) => c.dataset.id);
+    // 숙소/항공편(자동 항목)은 고정 sort_order를 유지해야 하므로 재정렬 대상에서 제외한다.
+    // (일반 항목만 0..n-1로 renumber → 자동 항목의 -1000/-900/500/1000 값이 보존된다.)
+    const normalIds = new Set(
+      A.tripState.items
+        .filter((i) => i.day_index === A.activeDay && i.category !== "move" && i.category !== "stay")
+        .map((i) => String(i.id))
+    );
+    const ids = Array.from(list.querySelectorAll(".item-card"))
+      .map((c) => c.dataset.id)
+      .filter((id) => normalIds.has(String(id)));
     try {
       await apiFetch(`/api/trips/${TRIP_CODE}/items/reorder`, { method: "PUT", body: JSON.stringify({ order: ids }) });
       await refreshState();
