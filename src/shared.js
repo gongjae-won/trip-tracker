@@ -19,9 +19,10 @@ function dayColor(dayIndex) {
   return DAY_PALETTE[(dayIndex - 1) % DAY_PALETTE.length];
 }
 
+// 순서 = 일정추가 카테고리 선택지에 노출되는 순서(맛집을 최상단으로).
 const CATEGORIES = {
-  tour: { emoji: "🏛", label: "관광" },
   food: { emoji: "🍜", label: "맛집" },
+  tour: { emoji: "🏛", label: "관광" },
   cafe: { emoji: "☕", label: "카페" },
   shop: { emoji: "🛍", label: "쇼핑" },
   transit: { emoji: "🚕", label: "교통" },

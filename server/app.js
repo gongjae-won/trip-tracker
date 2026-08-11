@@ -1088,6 +1088,41 @@ app.delete("/api/trips/:code/items/:itemId", async (req, res) => {
   }
 });
 
+// 일정 항목을 후보(위시리스트)로 되돌린다(promote의 반대). trip_candidates에 옮기고 일정에서 삭제한다.
+app.post("/api/trips/:code/items/:itemId/to-candidate", async (req, res) => {
+  try {
+    const trip = await findTripByCode(req.params.code);
+    if (!trip) return res.status(404).json({ error: "해당 코드의 여행을 찾을 수 없습니다." });
+
+    const { data: item, error: gErr } = await supabase
+      .from("itinerary_items").select("*")
+      .eq("id", req.params.itemId).eq("trip_id", trip.id).maybeSingle();
+    if (gErr) throw gErr;
+    if (!item) return res.status(404).json({ error: "일정을 찾을 수 없습니다." });
+    // 항공편/숙소(move/stay)는 여행 설정에서 자동 관리되는 항목이라 후보로 보낼 수 없다.
+    if (item.category === "move" || item.category === "stay") {
+      return res.status(400).json({ error: "항공편/숙소는 후보로 보낼 수 없어요." });
+    }
+
+    const { data: candidate, error: insErr } = await supabase
+      .from("trip_candidates").insert({
+        trip_id: trip.id, category: item.category, place_name: item.place_name,
+        address: item.address, lat: item.lat, lng: item.lng, notes: item.notes || ""
+      })
+      .select().single();
+    if (insErr) throw insErr;
+
+    const { error: delErr } = await supabase
+      .from("itinerary_items").delete().eq("id", item.id).eq("trip_id", trip.id);
+    if (delErr) throw delErr;
+
+    res.json({ ok: true, candidate });
+  } catch (err) {
+    console.error("[POST /api/trips/:code/items/:itemId/to-candidate] 오류:", err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // ---------------- 경비/지출 ----------------
 // 지출 목록은 GET /api/trips/:code 상태에 expenses로 함께 실려 오므로 별도 조회 라우트는 두지 않는다.
 

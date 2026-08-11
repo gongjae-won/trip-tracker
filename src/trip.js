@@ -1036,7 +1036,7 @@ function closeSheet() { el("sheetRoot").innerHTML = ""; clearCandidateMarkers();
 // ---------------- 일정 후보(위시리스트) ----------------
 // 아직 며칠차에 넣을지 안 정한 "가고 싶은 곳"을 모아두는 풀. 시트를 열면 화면 하단에 목록이,
 // 상단 지도엔 후보 위치가 오버레이된다. 원하는 곳을 골라 N일차 일정으로 보낼 수 있다.
-const CAND_CATS = ["tour", "food", "cafe", "shop", "transit", "lodging"];
+const CAND_CATS = ["food", "tour", "cafe", "shop", "transit", "lodging"];
 
 function candidatePinUrl() {
   // 후보 전용 마커: 요일 색(따뜻한 톤)과 구분되도록 보라 액센트 + 점선 테두리 + ★.
@@ -1673,11 +1673,26 @@ function openItemActionSheet(item) {
     <div class="sheet-desc">이 일정을 수정하거나 삭제할 수 있어요.</div>
     <div style="display:flex;flex-direction:column;gap:10px;margin-top:14px">
       <button type="button" class="btn btn-outline" id="itemActionEdit" style="padding:14px;font-size:13px">✎ 수정하기</button>
+      <button type="button" class="btn btn-outline" id="itemActionToCandidate" style="padding:14px;font-size:13px;color:#6a5cc9;border-color:#7C6FD6">⭐ 후보로 보내기</button>
       <button type="button" class="btn btn-outline" id="itemActionDelete" style="padding:14px;font-size:13px;color:var(--diff-del-badge-fg);border-color:var(--diff-del-border)">🗑 삭제하기</button>
     </div>
   `);
   sheet.querySelector("#itemActionEdit").addEventListener("click", () => openPlaceFormSheet({ mode: "edit", item }));
+  sheet.querySelector("#itemActionToCandidate").addEventListener("click", () => sendItemToCandidate(item));
   sheet.querySelector("#itemActionDelete").addEventListener("click", () => confirmDeleteItem(item));
+}
+
+// 일정 항목을 후보(위시리스트)로 되돌린다(promote의 반대). 서버가 trip_candidates에 옮기고 일정에서 삭제한다.
+async function sendItemToCandidate(item) {
+  try {
+    await apiFetch(`/api/trips/${TRIP_CODE}/items/${item.id}/to-candidate`, { method: "POST" });
+    await refreshState();
+    closeSheet();
+    renderCurrentScreen();
+    showToast("후보로 보냈어요");
+  } catch (err) {
+    alert(err.message);
+  }
 }
 
 async function confirmDeleteItem(item) {
