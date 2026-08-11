@@ -400,6 +400,9 @@ function bindTabBar() {
 }
 function showScreen(screen) {
   if (A.screen === "map" && screen !== "map") closeMiniCard(); // 지도를 떠날 땐 열어둔 장소 카드도 닫는다
+  // 후보 시트는 일정 화면의 지도에 후보 핀을 겹쳐 보여주는 것이라, 다른 화면으로 가면 시트와 핀을
+  // 함께 정리한다(안 그러면 후보 핀이 다른 화면 지도에 그대로 남는다).
+  if (A.screen === "edit" && screen !== "edit" && A.candidateMarkers.length) closeSheet();
   A.screen = screen;
   el("screenEdit").style.display = screen === "edit" ? "flex" : "none";
   el("screenMap").style.display = screen === "map" ? "flex" : "none";
@@ -684,7 +687,9 @@ function renderEditScreen() {
   if (window.google && window.google.maps) {
     const { bounds, any } = placeMarkers(items, { onClick: (it) => { document.getElementById("card-" + it.id)?.scrollIntoView({ block: "center", behavior: "smooth" }); } });
     drawRoute(items, dc.base, {});
-    if (any) A.map.fitBounds(bounds, 40);
+    // 후보 시트가 열려 있으면 지도 뷰는 후보 핀 기준(showCandidateMarkers)이 잡는다.
+    // 여기서 일정 기준으로 다시 맞추면 후보 핀이 시트 뒤로 밀려 안 보인다.
+    if (any && !A.candidateMarkers.length) A.map.fitBounds(bounds, 40);
   }
 }
 

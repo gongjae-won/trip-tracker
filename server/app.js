@@ -935,8 +935,13 @@ app.post("/api/trips/:code/candidates/:id/promote", async (req, res) => {
   try {
     const trip = await findTripByCode(req.params.code);
     if (!trip) return res.status(404).json({ error: "해당 코드의 여행을 찾을 수 없습니다." });
+    // 여행 기간을 벗어난 day_index를 그대로 받으면 어느 화면에도 안 보이는 '유령 일정'이 만들어져
+    // 상태 응답만 오염시킨다(일차 탭은 1..dayCount만 그리기 때문). 상한까지 검증한다.
+    const dayCount = nightsBetween(trip.start_date, trip.end_date) + 1;
     const dayIndex = Number(req.body.day_index);
-    if (!dayIndex || dayIndex < 1) return res.status(400).json({ error: "day_index는 1 이상이어야 합니다." });
+    if (!Number.isInteger(dayIndex) || dayIndex < 1 || dayIndex > dayCount) {
+      return res.status(400).json({ error: `day_index는 1~${dayCount} 사이여야 합니다.` });
+    }
 
     const { data: cand, error: cErr } = await supabase
       .from("trip_candidates").select("*")
