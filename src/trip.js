@@ -15,6 +15,7 @@ const A = {
   tripState: null, // { trip, participants, items }
   map: null,
   mapMarkers: [],
+  candidateMarkers: [], // 후보 시트 열림 동안 지도에 오버레이되는 후보 마커
   mapRenderers: [],
   selectedItemId: null,
   weatherByDate: null, // { 'YYYY-MM-DD': {code,tmax,tmin} }
@@ -334,7 +335,8 @@ function stateSignature(s) {
       t: s.trip,
       p: (s.participants || []).map((x) => [x.id, x.name, x.color]),
       i: (s.items || []).map((x) => [x.id, x.day_index, x.sort_order, x.place_name, x.category, x.start_time, x.duration_minutes, x.notes, x.status, x.rating, (x.checkins || []).length]),
-      e: (s.expenses || []).map((x) => [x.id, x.title, x.amount, x.category, x.spent_on])
+      e: (s.expenses || []).map((x) => [x.id, x.title, x.amount, x.category, x.spent_on]),
+      c: (s.candidates || []).map((x) => [x.id, x.place_name, x.category, x.notes, x.lat, x.lng])
     });
   } catch (_) { return ""; }
 }
@@ -594,6 +596,7 @@ function bindEditScreen() {
   el("addItemBtn").addEventListener("click", () => openPlaceFormSheet({ mode: "add", dayIndex: A.activeDay }));
   el("aiEditBtn").addEventListener("click", openAiEditSheet);
   el("sortTimeBtn").addEventListener("click", sortDayByTime);
+  el("candBtn").addEventListener("click", openCandidateSheet);
 }
 
 // 해당 일의 '일반' 일정만 시작 시간 순으로 정렬한다. 공항(move)·자동 숙소(stay: 밤 숙소/출발 숙소)는
@@ -1004,17 +1007,17 @@ async function setStatus(itemId, status) {
 }
 
 // ---------------- 시트 (초대 / 장소 추가) ----------------
-function openSheet(html, { dismissable = true } = {}) {
+function openSheet(html, { dismissable = true, noOverlay = false, className = "" } = {}) {
   const root = el("sheetRoot");
   root.innerHTML = "";
-  if (dismissable) {
+  if (dismissable && !noOverlay) {
     const overlay = document.createElement("div");
     overlay.className = "sheet-overlay";
     overlay.addEventListener("click", closeSheet);
     root.appendChild(overlay);
   }
   const sheet = document.createElement("div");
-  sheet.className = "sheet pop-in";
+  sheet.className = "sheet pop-in" + (className ? " " + className : "");
   sheet.innerHTML = html;
   if (dismissable) {
     const closeBtn = document.createElement("button");
@@ -1028,7 +1031,153 @@ function openSheet(html, { dismissable = true } = {}) {
   root.appendChild(sheet);
   return sheet;
 }
-function closeSheet() { el("sheetRoot").innerHTML = ""; }
+function closeSheet() { el("sheetRoot").innerHTML = ""; clearCandidateMarkers(); }
+
+// ---------------- 일정 후보(위시리스트) ----------------
+// 아직 며칠차에 넣을지 안 정한 "가고 싶은 곳"을 모아두는 풀. 시트를 열면 화면 하단에 목록이,
+// 상단 지도엔 후보 위치가 오버레이된다. 원하는 곳을 골라 N일차 일정으로 보낼 수 있다.
+const CAND_CATS = ["tour", "food", "cafe", "shop", "transit", "lodging"];
+
+function candidatePinUrl() {
+  // 후보 전용 마커: 요일 색(따뜻한 톤)과 구분되도록 보라 액센트 + 점선 테두리 + ★.
+  const color = "#7C6FD6";
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="30" height="30" viewBox="0 0 26 26">`
+    + `<circle cx="13" cy="13" r="10.5" fill="#fff" stroke="${color}" stroke-width="2.5" stroke-dasharray="3 2.4"/>`
+    + `<text x="13" y="17.5" text-anchor="middle" font-family="Arial,sans-serif" font-size="12" fill="${color}">★</text></svg>`;
+  return "data:image/svg+xml;charset=UTF-8," + encodeURIComponent(svg);
+}
+
+function clearCandidateMarkers() {
+  (A.candidateMarkers || []).forEach((m) => m.setMap(null));
+  A.candidateMarkers = [];
+}
+
+function showCandidateMarkers() {
+  clearCandidateMarkers();
+  if (!A.map || !(window.google && window.google.maps)) return;
+  const cands = (A.tripState.candidates || []).filter((c) => c.lat != null && c.lng != null);
+  if (!cands.length) return;
+  const bounds = new google.maps.LatLngBounds();
+  cands.forEach((c) => {
+    const pos = { lat: c.lat, lng: c.lng };
+    bounds.extend(pos);
+    const m = new google.maps.Marker({
+      position: pos, map: A.map, title: "⭐ " + c.place_name, zIndex: 60,
+      icon: { url: candidatePinUrl(), scaledSize: new google.maps.Size(30, 30), anchor: new google.maps.Point(15, 15) }
+    });
+    A.candidateMarkers.push(m);
+  });
+  // 후보 시트가 화면 하단을 덮으므로 아래쪽 여백을 크게 줘 상단(보이는 영역)에 핀이 오게 한다.
+  A.map.fitBounds(bounds, { top: 40, right: 40, bottom: 220, left: 40 });
+}
+
+function openCandidateSheet() {
+  const cands = A.tripState.candidates || [];
+  const dayN = daysCount();
+  const dayOpts = Array.from({ length: dayN }, (_, i) => `<option value="${i + 1}">${i + 1}일차</option>`).join("");
+  const editable = !READ_ONLY;
+
+  const rows = cands.length ? cands.map((c) => {
+    const cat = CATEGORIES[c.category] || CATEGORIES.tour;
+    const memo = c.notes && c.notes.trim() ? `<div class="cand-memo">📝 ${escapeHtml(c.notes.trim())}</div>` : "";
+    const noGeo = (c.lat == null || c.lng == null) ? '<span class="cand-nogeo">위치 미지정</span>' : "";
+    const actions = editable ? `
+      <div class="cand-actions">
+        <select class="cand-day" data-id="${c.id}">${dayOpts}</select>
+        <button type="button" class="mini-btn cand-send" data-id="${c.id}">보내기</button>
+        <button type="button" class="cand-del" data-id="${c.id}" aria-label="삭제">🗑</button>
+      </div>` : "";
+    return `
+      <div class="cand-row">
+        <div class="cand-emoji">${cat.emoji}</div>
+        <div class="cand-body">
+          <div class="cand-name">${escapeHtml(c.place_name)} ${noGeo}</div>
+          ${c.address ? `<div class="cand-addr">${escapeHtml(c.address)}</div>` : ""}
+          ${memo}
+        </div>
+        ${actions}
+      </div>`;
+  }).join("") : '<div class="cand-empty">아직 후보가 없어요.' + (editable ? '<br>가고 싶은 곳을 검색해 추가해보세요.' : '') + '</div>';
+
+  const addForm = editable ? `
+    <div class="cand-add">
+      <input class="field-input cand-new-input" id="candNewInput" placeholder="가고 싶은 곳 검색 (예: 성산일출봉)" autocomplete="off">
+      <div class="cand-add-row">
+        <select class="cand-new-cat" id="candNewCat">
+          ${CAND_CATS.map((k) => `<option value="${k}">${CATEGORIES[k].emoji} ${CATEGORIES[k].label}</option>`).join("")}
+        </select>
+        <input class="field-input cand-new-note" id="candNewNote" placeholder="메모(선택)">
+        <button type="button" class="mini-btn cand-add-btn" id="candAddBtn">＋ 추가</button>
+      </div>
+    </div>` : "";
+
+  const html = `
+    <div class="sheet-grab"></div>
+    <div class="sheet-title">⭐ 가고 싶은 후보</div>
+    <div class="sheet-desc">며칠차에 넣을지 안 정한 곳을 모아두고, 위 지도에서 위치를 보며 원하는 날로 보낼 수 있어요.</div>
+    ${addForm}
+    <div class="cand-list">${rows}</div>`;
+
+  const sheet = openSheet(html, { noOverlay: true, className: "sheet-candidate" });
+
+  // 지도에 후보 마커 오버레이(시트는 하단, 지도는 상단에 보임).
+  showCandidateMarkers();
+
+  if (!editable) return;
+
+  // 추가 폼: 장소 검색 자동완성으로 좌표 캡처(목록에서 골라야 좌표 확정).
+  let newGeo = null;
+  const newInput = el("candNewInput");
+  attachPlaceAutocomplete(newInput, (geo) => { newGeo = geo; });
+  newInput.addEventListener("input", () => {
+    if (newGeo && newInput.value.trim() !== newGeo.name) newGeo = null; // 이름 손타이핑 시 옛 좌표 버림
+  });
+
+  el("candAddBtn").addEventListener("click", async () => {
+    const name = newInput.value.trim();
+    if (!name) { showToast("장소 이름을 입력해주세요"); return; }
+    const body = {
+      place_name: newGeo ? newGeo.name : name,
+      category: el("candNewCat").value,
+      notes: el("candNewNote").value.trim(),
+      address: newGeo ? newGeo.address : "",
+      lat: newGeo ? newGeo.lat : null,
+      lng: newGeo ? newGeo.lng : null
+    };
+    try {
+      await apiFetch(`/api/trips/${TRIP_CODE}/candidates`, { method: "POST", body: JSON.stringify(body) });
+      await refreshState();
+      renderEditScreen();
+      openCandidateSheet();
+    } catch (err) { showToast(err.message); }
+  });
+
+  sheet.querySelectorAll(".cand-del").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      try {
+        await apiFetch(`/api/trips/${TRIP_CODE}/candidates/${btn.dataset.id}`, { method: "DELETE" });
+        await refreshState();
+        renderEditScreen();
+        openCandidateSheet();
+      } catch (err) { showToast(err.message); }
+    });
+  });
+
+  sheet.querySelectorAll(".cand-send").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.dataset.id;
+      const sel = sheet.querySelector(`.cand-day[data-id="${id}"]`);
+      const dayIndex = Number(sel ? sel.value : 1);
+      try {
+        await apiFetch(`/api/trips/${TRIP_CODE}/candidates/${id}/promote`, { method: "POST", body: JSON.stringify({ day_index: dayIndex }) });
+        await refreshState();
+        renderEditScreen();
+        openCandidateSheet();
+        showToast(`${dayIndex}일차 일정으로 보냈어요`);
+      } catch (err) { showToast(err.message); }
+    });
+  });
+}
 
 function openInviteSheet() {
   const link = `${window.location.origin}${window.location.pathname}?code=${TRIP_CODE}`;

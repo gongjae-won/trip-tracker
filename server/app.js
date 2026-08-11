@@ -133,7 +133,7 @@ async function loadTripState(trip, { forRead = false } = {}) {
   // 예전엔 items를 먼저 받고 그 id들로 checkins를 2차 조회했다(순차 왕복 2단계). Railway(싱가포르)↔
   // Supabase(서울) 왕복이 매 단계 지연이라, checkins를 items 쿼리에 중첩(embed)해 한 번에 받아온다.
   // 이제 participants/items(+checkins)/expenses 세 쿼리가 전부 병렬 1단계로 끝난다.
-  const [{ data: participants, error: pErr }, { data: items, error: iErr }, { data: expenses, error: eErr }] = await Promise.all([
+  const [{ data: participants, error: pErr }, { data: items, error: iErr }, { data: expenses, error: eErr }, { data: candidates, error: cErr }] = await Promise.all([
     supabase.from("participants").select("*").eq("trip_id", trip.id).order("created_at"),
     supabase
       .from("itinerary_items")
@@ -146,11 +146,17 @@ async function loadTripState(trip, { forRead = false } = {}) {
       .select("*")
       .eq("trip_id", trip.id)
       .order("spent_on", { ascending: true, nullsFirst: true })
+      .order("created_at"),
+    supabase
+      .from("trip_candidates")
+      .select("*")
+      .eq("trip_id", trip.id)
       .order("created_at")
   ]);
   if (pErr) throw pErr;
   if (iErr) throw iErr;
   if (eErr) throw eErr;
+  if (cErr) throw cErr;
 
   // 중첩돼 온 checkins를 프론트가 기대하는 평평한 형태로 변환한다.
   const mapItem = ({ checkins, ...it }) => ({
@@ -167,7 +173,8 @@ async function loadTripState(trip, { forRead = false } = {}) {
     trip: sanitizeTrip(trip, { forRead }),
     participants,
     items: items.map(mapItem),
-    expenses: expenses || []
+    expenses: expenses || [],
+    candidates: candidates || []
   };
 }
 
@@ -856,6 +863,118 @@ app.put("/api/trips/:code/items/reorder", async (req, res) => {
     res.json({ ok: true });
   } catch (err) {
     console.error("[PUT /api/trips/:code/items/reorder] 오류:", err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ---------------- 일정 후보(위시리스트) ----------------
+// 아직 며칠차에 넣을지 안 정한 "가고 싶은 곳" 풀. day_index가 없어 기존 일정 정렬/날씨/동기화와
+// 완전히 분리된다. "N일차로 보내기"(promote)는 itinerary_items로 옮기고 후보에서 삭제한다.
+app.post("/api/trips/:code/candidates", async (req, res) => {
+  try {
+    const trip = await findTripByCode(req.params.code);
+    if (!trip) return res.status(404).json({ error: "해당 코드의 여행을 찾을 수 없습니다." });
+    const { category, place_name, address, lat, lng, notes } = req.body;
+    if (!place_name || !place_name.trim()) return res.status(400).json({ error: "place_name은 필수입니다." });
+    const { data, error } = await supabase
+      .from("trip_candidates")
+      .insert({
+        trip_id: trip.id, category: category || "tour", place_name: place_name.trim(),
+        address: address || null, lat: lat ?? null, lng: lng ?? null, notes: notes || ""
+      })
+      .select().single();
+    if (error) throw error;
+    res.json(data);
+  } catch (err) {
+    console.error("[POST /api/trips/:code/candidates] 오류:", err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.put("/api/trips/:code/candidates/:id", async (req, res) => {
+  try {
+    const trip = await findTripByCode(req.params.code);
+    if (!trip) return res.status(404).json({ error: "해당 코드의 여행을 찾을 수 없습니다." });
+    const { category, place_name, address, lat, lng, notes } = req.body;
+    const patch = {};
+    if (category !== undefined) patch.category = category;
+    if (place_name !== undefined) patch.place_name = place_name;
+    if (address !== undefined) patch.address = address;
+    if (lat !== undefined) patch.lat = lat;
+    if (lng !== undefined) patch.lng = lng;
+    if (notes !== undefined) patch.notes = notes;
+    const { data, error } = await supabase
+      .from("trip_candidates").update(patch)
+      .eq("id", req.params.id).eq("trip_id", trip.id)
+      .select().single();
+    if (error) throw error;
+    res.json(data);
+  } catch (err) {
+    console.error("[PUT /api/trips/:code/candidates/:id] 오류:", err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete("/api/trips/:code/candidates/:id", async (req, res) => {
+  try {
+    const trip = await findTripByCode(req.params.code);
+    if (!trip) return res.status(404).json({ error: "해당 코드의 여행을 찾을 수 없습니다." });
+    const { error } = await supabase
+      .from("trip_candidates").delete()
+      .eq("id", req.params.id).eq("trip_id", trip.id);
+    if (error) throw error;
+    res.json({ ok: true });
+  } catch (err) {
+    console.error("[DELETE /api/trips/:code/candidates/:id] 오류:", err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 후보를 N일차 일정으로 이동: itinerary_items에 추가하고 후보에서 삭제한다.
+app.post("/api/trips/:code/candidates/:id/promote", async (req, res) => {
+  try {
+    const trip = await findTripByCode(req.params.code);
+    if (!trip) return res.status(404).json({ error: "해당 코드의 여행을 찾을 수 없습니다." });
+    const dayIndex = Number(req.body.day_index);
+    if (!dayIndex || dayIndex < 1) return res.status(400).json({ error: "day_index는 1 이상이어야 합니다." });
+
+    const { data: cand, error: cErr } = await supabase
+      .from("trip_candidates").select("*")
+      .eq("id", req.params.id).eq("trip_id", trip.id).maybeSingle();
+    if (cErr) throw cErr;
+    if (!cand) return res.status(404).json({ error: "후보를 찾을 수 없습니다." });
+
+    // day_date는 trip 시작일 기준으로 서버가 계산(클라이언트 시간대 오차 방지).
+    const d = new Date(trip.start_date + "T00:00:00");
+    d.setDate(d.getDate() + (dayIndex - 1));
+    const dayDate = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+
+    // 해당 일 일반 항목의 다음 순번(고정 sort_order를 쓰는 move/stay는 제외).
+    const { data: maxRow } = await supabase
+      .from("itinerary_items").select("sort_order")
+      .eq("trip_id", trip.id).eq("day_index", dayIndex)
+      .not("category", "in", "(move,stay)")
+      .order("sort_order", { ascending: false }).limit(1).maybeSingle();
+    const nextOrder = maxRow ? maxRow.sort_order + 1 : 0;
+
+    const { data: item, error: insErr } = await supabase
+      .from("itinerary_items").insert({
+        trip_id: trip.id, day_index: dayIndex, day_date: dayDate,
+        category: cand.category || "tour", place_name: cand.place_name,
+        address: cand.address, lat: cand.lat, lng: cand.lng,
+        start_time: null, duration_minutes: null, notes: cand.notes || "",
+        is_added: false, sort_order: nextOrder
+      })
+      .select().single();
+    if (insErr) throw insErr;
+
+    const { error: delErr } = await supabase
+      .from("trip_candidates").delete().eq("id", cand.id).eq("trip_id", trip.id);
+    if (delErr) throw delErr;
+
+    res.json({ ok: true, item });
+  } catch (err) {
+    console.error("[POST /api/trips/:code/candidates/:id/promote] 오류:", err.message);
     res.status(500).json({ error: err.message });
   }
 });
