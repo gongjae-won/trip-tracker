@@ -584,6 +584,7 @@ app.post("/api/trips/:code/items/batch", async (req, res) => {
         duration_minutes: it.duration_minutes || null,
         notes: it.notes || "",
         is_added: false,
+        is_ai: true, // 이 batch는 AI 일정 생성에서만 호출된다
         sort_order: maxByDay[it.day_index]
       };
     });
@@ -800,7 +801,7 @@ app.post("/api/trips/:code/items", async (req, res) => {
 
     const {
       day_index, day_date, category, place_name, address,
-      lat, lng, start_time, duration_minutes, notes, is_added
+      lat, lng, start_time, duration_minutes, notes, is_added, is_ai
     } = req.body;
     if (day_index == null || !day_date || !place_name) {
       return res.status(400).json({ error: "day_index, day_date, place_name은 필수입니다." });
@@ -824,7 +825,7 @@ app.post("/api/trips/:code/items", async (req, res) => {
         trip_id: trip.id, day_index, day_date,
         category: category || "tour", place_name, address,
         lat, lng, start_time, duration_minutes, notes,
-        is_added: !!is_added, sort_order: nextOrder
+        is_added: !!is_added, is_ai: !!is_ai, sort_order: nextOrder
       })
       .select()
       .single();

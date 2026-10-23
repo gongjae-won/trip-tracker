@@ -58,6 +58,7 @@ create table itinerary_items (
   status text not null default 'planned'
     check (status in ('planned','visited','skipped')),
   is_added boolean not null default false,
+  is_ai boolean not null default false, -- AI 일정 생성/수정으로 추가된 항목
   sort_order integer not null default 0,
   created_at timestamptz not null default now()
 );

@@ -706,6 +706,14 @@ function renderDayTabs(container, activeDay, onPick) {
   }
 }
 
+// 일정 카드의 출처 배지. 항공편/숙소(move/stay)는 설정에서 자동으로 채워지는 항목이라 배지가 없다.
+function itemBadge(item) {
+  if (item.is_added) return '<span class="badge badge-added">즉흥</span>';
+  if (item.category === "stay" || item.category === "move") return "";
+  if (item.is_ai) return '<span class="badge badge-ai">AI 추천</span>';
+  return '<span class="badge badge-user">직접 추가</span>';
+}
+
 function renderItemCard(item, orderNum) {
   const dc = dayColor(item.day_index);
   const cat = CATEGORIES[item.category] || CATEGORIES.tour;
@@ -726,7 +734,7 @@ function renderItemCard(item, orderNum) {
     <div class="body">
       <div class="name-row">
         <span class="pname" style="${skipped ? "text-decoration:line-through;color:var(--text-placeholder)" : ""}">${escapeHtml(item.place_name)}</span>
-        ${item.is_added ? '<span class="badge badge-added">즉흥</span>' : (item.category === "stay" || item.category === "move" ? "" : '<span class="badge badge-user">직접 추가</span>')}
+        ${itemBadge(item)}
         ${item.status === "visited" ? '<span class="badge" style="background:' + dc.tint + ';color:' + dc.base + '">방문 완료 ✓</span>' : ""}
       </div>
       <div class="meta">${metaParts.join(" · ") || "시간 미정"}</div>
@@ -2235,7 +2243,7 @@ async function applyAiOps(operations) {
         category: op.category || "tour", place_name: op.name || "새 장소",
         address: op._address || "", lat: op._lat ?? null, lng: op._lng ?? null,
         start_time: op.start_time || null, duration_minutes: op.duration_minutes || null,
-        notes: op.notes || ""
+        notes: op.notes || "", is_ai: true
       };
       await apiFetch(`/api/trips/${TRIP_CODE}/items`, { method: "POST", body: JSON.stringify(body) });
     } else if (op.action === "update") {
