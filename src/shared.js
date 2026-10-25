@@ -278,13 +278,15 @@ function weatherEmoji(code) {
   return "☁️";
 }
 // start~end(YYYY-MM-DD) 사이 일자별 날씨를 { date: {code, tmax, tmin} }로 반환. 실패/예보없음이면 {}.
-// Open-Meteo 예보는 오늘-89일 ~ 오늘+15일만 받는다. 범위를 하나라도 벗어나면 요청 전체가 400이라
+// Open-Meteo 예보는 오늘-89일 ~ 오늘+15일(UTC 기준)만 받는다. 범위를 하나라도 벗어나면 요청 전체가 400이라
 // (예: 출발 10일 전에 13일짜리 여행 조회) 범위 안 날짜까지 다 비었었다 → 범위로 잘라서 요청한다.
 async function fetchWeatherRange(lat, lng, start, end) {
   if (lat == null || lng == null) return {};
   const iso = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-  const lo = new Date(); lo.setDate(lo.getDate() - 89);
-  const hi = new Date(); hi.setDate(hi.getDate() + 15);
+  // 허용 범위는 Open-Meteo 서버의 UTC 날짜 기준이라, 한국 새벽처럼 로컬 날짜가 하루 앞서면 +15일이 범위를
+  // 넘는다(실측: KST 10/26 새벽에 11/10 요청 → 400). 하루씩 여유를 둔다(빠진 날은 평년값으로 채워짐).
+  const lo = new Date(); lo.setDate(lo.getDate() - 88);
+  const hi = new Date(); hi.setDate(hi.getDate() + 14);
   if (start < iso(lo)) start = iso(lo);
   if (end > iso(hi)) end = iso(hi);
   if (start > end) return {};
