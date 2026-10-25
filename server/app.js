@@ -223,6 +223,28 @@ function nightsBetween(start, end) {
   return Math.round((new Date(end) - new Date(start)) / 86400000);
 }
 
+// AI 프롬프트용 일자별 날짜 목록: [{ day: 1, date: "2026-12-19", weekday: "토" }, ...].
+// 날짜를 알려줘야 크리스마스·연말 같은 휴무일과 요일별 정기휴무, 계절(일몰 시각)을 반영할 수 있다.
+function dayDates(start, days) {
+  const weekdays = ["일", "월", "화", "수", "목", "금", "토"];
+  const out = [];
+  for (let i = 0; i < days; i++) {
+    const d = new Date(start + "T00:00:00Z");
+    d.setUTCDate(d.getUTCDate() + i);
+    out.push({ day: i + 1, date: d.toISOString().slice(0, 10), weekday: weekdays[d.getUTCDay()] });
+  }
+  return out;
+}
+
+// 일정 생성·수정 프롬프트가 공유하는 해외/다도시 규칙.
+const PLACE_RULES =
+  "각 장소에는 city(그 장소가 실제로 있는 도시명, 한국어)와 search_query(구글 지도에서 정확히 찾히도록 현지 공식 명칭 + 도시명, " +
+  "예: 'Alhambra Granada', 'Mercado de Triana Sevilla')를 반드시 채워. 여행지가 '스페인 남부'처럼 넓은 지역이거나 요청에 여러 도시가 " +
+  "나오면 도시별로 묶어 지리적으로 자연스러운 순서로 돌고, 도시를 옮기는 날에는 category=transit 항목을 넣어 " +
+  "(name 예: '세비야 → 그라나다 (ALSA 버스)', city=출발 도시, search_query=출발 역/터미널의 현지 명칭, duration_minutes=실제 소요시간). " +
+  "dates의 날짜·요일을 확인해서 공휴일(예: 12/25, 1/1)과 그 전날 오후·저녁, 요일별 정기휴무(예: 월요일 휴관 박물관)에 닫는 곳은 피하고, " +
+  "계절의 일몰 시각을 고려해 야외 관광은 해 있을 때 배치해. 사전 예약이 필수인 곳(예: 알함브라)은 notes에 '사전 예약 필수'라고 적어.";
+
 // trips.flight_out/flight_in/accommodation(jsonb)로부터 itinerary_items의 move/stay 항목을
 // 다시 만든다. 이 두 카테고리는 항상 "여행 설정"이 원본(source of truth)이므로, 설정이 바뀔 때마다
 // 기존 move/stay 항목을 지우고 최신 값으로 새로 채우는 방식(멱등)으로 동기화한다.
@@ -409,24 +431,27 @@ app.post("/api/itinerary/generate", async (req, res) => {
       system:
         "너는 여행 일정 플래너야. 주어진 여행지·기간·여행 스타일(휴양·미식·관광·쇼핑, 0~100)·사용자의 구체적 요청·숙소 정보를 " +
         "참고해서 일자별로 방문할 장소 리스트를 만들어. 규칙: " +
-        "1) 하루에 3~5곳, 시간 순서대로(start_time, 24시간 HH:MM). 2) 이동 동선이 자연스럽도록 지리적으로 가까운 곳끼리 묶어. " +
-        "3) 카테고리는 tour(관광)/food(맛집)/cafe(카페)/shop(쇼핑) 중 하나. 이동/숙소 항목은 만들지 마. " +
+        "1) 하루에 4~5곳, 시간 순서대로(start_time, 24시간 HH:MM). 2) 이동 동선이 자연스럽도록 지리적으로 가까운 곳끼리 묶어. " +
+        "3) 카테고리는 tour(관광)/food(맛집)/cafe(카페)/shop(쇼핑)/transit(도시 간 이동) 중 하나. 항공편/숙소 항목은 만들지 마. " +
         "4) 사용자가 특정 지역·음식·활동을 언급했으면 최대한 반영해. " +
-        "5) 장소 이름은 지도 검색(장소명 + 도시명)으로 실제 찾아질 법한, 그 지역에 있을 법한 구체적인 이름으로 적어 " +
-        "(예: '맛있는 식당' 같은 일반 명사 대신 실존 가능성이 높은 고유명사 스타일로). " +
-        "6) notes는 한 줄(20자 내외)로 왜 추천하는지/뭘 하면 좋은지.",
+        "5) 장소 이름(name)은 한글로만(한자·중국어 금지), 실제 존재하는 구체적인 고유명사로 적어('맛있는 식당' 같은 일반 명사 금지). " +
+        "식당·카페는 지어내지 말고 오래 영업한 유명한 곳(시장, 노포, 대표 타파스 바 등)처럼 실존이 확실한 곳만 골라. " +
+        "6) notes는 한 줄(20자 내외)로 왜 추천하는지/뭘 하면 좋은지. " +
+        "7) " + PLACE_RULES,
       messages: [
         {
           role: "user",
           content: JSON.stringify({
             city, country, days,
+            dates: dayDates(start_date, days),
             style: style || {},
             request: request_text || "(특별한 요청 없음)",
             accommodation: accommodation || {}
           })
         }
       ],
-      maxTokens: Math.min(4096, 300 + 450 * days),
+      // 장소당 city/search_query가 붙어 토큰이 늘었다. 예전 상한(4096)은 13일 일정이면 하루 3곳 정도로 빈약해졌다.
+      maxTokens: Math.min(16000, 800 + 800 * days),
       tool: {
         name: "set_itinerary",
         description: "일자별 방문 장소 리스트를 반환한다.",
@@ -445,12 +470,14 @@ app.post("/api/itinerary/generate", async (req, res) => {
                       type: "object",
                       properties: {
                         name: { type: "string" },
-                        category: { type: "string", enum: ["tour", "food", "cafe", "shop"] },
+                        city: { type: "string", description: "이 장소가 있는 도시명(한국어)" },
+                        search_query: { type: "string", description: "지도 검색용 현지 공식 명칭 + 도시명" },
+                        category: { type: "string", enum: ["tour", "food", "cafe", "shop", "transit"] },
                         start_time: { type: "string", description: "HH:MM, 24시간제" },
                         duration_minutes: { type: "integer" },
                         notes: { type: "string" }
                       },
-                      required: ["name", "category", "start_time"]
+                      required: ["name", "city", "search_query", "category", "start_time"]
                     }
                   }
                 },
@@ -474,7 +501,7 @@ app.post("/api/itinerary/generate", async (req, res) => {
 // 편집 op(add/update/delete) 목록을 반환한다. 좌표 resolve와 실제 저장은 프론트가 diff 확인 후 수행한다.
 app.post("/api/itinerary/edit", async (req, res) => {
   try {
-    const { city, country, days, request_text, itinerary } = req.body;
+    const { city, country, days, start_date, request_text, itinerary } = req.body;
     if (!request_text || !request_text.trim()) {
       return res.status(400).json({ error: "수정 요청 내용(request_text)은 필수입니다." });
     }
@@ -492,12 +519,14 @@ app.post("/api/itinerary/edit", async (req, res) => {
         "4) category는 tour(관광)/food(맛집)/cafe(카페)/shop(쇼핑)/transit(교통) 중 하나. 숙소·항공편은 절대 만들지 마. " +
         "5) 하루 안에서 시간 순서가 자연스럽도록 start_time(HH:MM, 24시간제)을 정해. " +
         "6) reason은 한국어 한 줄로 이 변경을 왜 했는지 사용자에게 보여줄 설명. " +
-        "7) 요청이 일정과 무관하거나 바꿀 게 없으면 operations를 빈 배열로 반환해.",
+        "7) 요청이 일정과 무관하거나 바꿀 게 없으면 operations를 빈 배열로 반환해. " +
+        "8) add/update에는 " + PLACE_RULES,
       messages: [
         {
           role: "user",
           content: JSON.stringify({
             city, country, days,
+            ...(start_date ? { dates: dayDates(start_date, days) } : {}),
             request: request_text,
             itinerary
           })
@@ -519,6 +548,8 @@ app.post("/api/itinerary/edit", async (req, res) => {
                   target_id: { type: "string", description: "update/delete 대상 기존 항목의 id (제공된 itinerary의 id)" },
                   day: { type: "integer", description: "add/update 시 일차(1부터)" },
                   name: { type: "string", description: "add/update 시 장소명" },
+                  city: { type: "string", description: "add/update 시 이 장소가 있는 도시명(한국어)" },
+                  search_query: { type: "string", description: "add/update 시 지도 검색용 현지 공식 명칭 + 도시명" },
                   category: { type: "string", enum: ["tour", "food", "cafe", "shop", "transit"] },
                   start_time: { type: "string", description: "HH:MM, 24시간제" },
                   duration_minutes: { type: "integer" },

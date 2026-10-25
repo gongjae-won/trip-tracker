@@ -324,9 +324,9 @@ async function generateAndSaveItinerary(trip, { city, country, style, requestTex
   }
   if (flatItems.length === 0) return;
 
-  const cityCenter = await geocodeCity(`${city} ${country}`);
-  const resolved = await Promise.all(flatItems.map(async (it) => {
-    const loc = await textSearchPlace(`${it.name} ${city}`, cityCenter);
+  const locs = await resolvePlaces(flatItems, { city, country });
+  const resolved = flatItems.map((it, idx) => {
+    const loc = locs[idx];
     const d = new Date(state.start + "T00:00:00");
     d.setDate(d.getDate() + (it.day - 1));
     const dayDate = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
@@ -337,7 +337,7 @@ async function generateAndSaveItinerary(trip, { city, country, style, requestTex
       start_time: it.start_time || null, duration_minutes: it.duration_minutes || null,
       notes: it.notes || ""
     };
-  }));
+  });
 
   setGenPhrase("일정을 마무리하는 중...");
   await apiFetch(`/api/trips/${trip.join_code}/items/batch`, { method: "POST", body: JSON.stringify({ items: resolved }) });

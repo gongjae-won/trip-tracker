@@ -207,6 +207,12 @@ async function loadWeather() {
         const w = await fetchWeatherRange(g.lat, g.lng, missing[0], missing[missing.length - 1]);
         missing.forEach((date) => { if (w[date]) out[date] = { ...w[date], src: "om" }; });
       }
+      // 예보 범위(16일) 밖 날짜는 평년값(최근 4년 같은 날 평균)으로 채운다. 출발이 가까워지면 예보로 바뀐다.
+      const farFuture = dates.filter((date) => !out[date] && date > todayIso());
+      if (farFuture.length) {
+        const c = await fetchClimateNormals(g.lat, g.lng, farFuture);
+        farFuture.forEach((date) => { if (c[date]) out[date] = c[date]; });
+      }
       return out;
     }));
     const result = Object.assign({}, ...partials);
@@ -287,6 +293,11 @@ async function renderHourlyPanel() {
   panel.appendChild(body);
   box.appendChild(panel);
 
+  const wDay = A.weatherByDate && A.weatherByDate[date];
+  if (wDay && wDay.src === "clim") {
+    body.innerHTML = '<div class="wx-hourly-msg">지금은 평년값(최근 4년 평균)이에요. 시간별 예보는 16일 전부터 볼 수 있어요</div>';
+    return;
+  }
   let data = { src: "om", hours: [] };
   try { data = await fetchHourly(di.lat, di.lng, date); } catch (_) {}
   if (!A.weatherExpanded) { panel.remove(); return; } // 로딩 중 닫혔으면 취소
@@ -1685,14 +1696,48 @@ function openItemActionSheet(item) {
     <div class="sheet-title">${escapeHtml(item.place_name)}</div>
     <div class="sheet-desc">이 일정을 수정하거나 삭제할 수 있어요.</div>
     <div style="display:flex;flex-direction:column;gap:10px;margin-top:14px">
+      ${item.category !== "transit" ? '<button type="button" class="btn btn-outline" id="itemActionHours" style="padding:14px;font-size:13px">🕒 영업시간 확인</button><div id="itemHoursBox" style="display:none"></div>' : ""}
       <button type="button" class="btn btn-outline" id="itemActionEdit" style="padding:14px;font-size:13px">✎ 수정하기</button>
       <button type="button" class="btn btn-outline" id="itemActionToCandidate" style="padding:14px;font-size:13px;color:#6a5cc9;border-color:#7C6FD6">⭐ 후보로 보내기</button>
       <button type="button" class="btn btn-outline" id="itemActionDelete" style="padding:14px;font-size:13px;color:var(--diff-del-badge-fg);border-color:var(--diff-del-border)">🗑 삭제하기</button>
     </div>
   `);
+  const hoursBtn = sheet.querySelector("#itemActionHours");
+  if (hoursBtn) hoursBtn.addEventListener("click", () => showItemHours(item, hoursBtn, sheet.querySelector("#itemHoursBox")));
   sheet.querySelector("#itemActionEdit").addEventListener("click", () => openPlaceFormSheet({ mode: "edit", item }));
   sheet.querySelector("#itemActionToCandidate").addEventListener("click", () => sendItemToCandidate(item));
   sheet.querySelector("#itemActionDelete").addEventListener("click", () => confirmDeleteItem(item));
+}
+
+// 구글 영업시간을 불러와 이 일정의 날짜·시작시각에 열려 있는지 알려준다(요일별 정기휴무 확인용).
+// 크리스마스 같은 공휴일 특별 영업은 구글에 날짜가 가까워져야 올라오므로 안내 문구를 함께 단다.
+async function showItemHours(item, btn, box) {
+  btn.disabled = true;
+  btn.textContent = "🕒 영업시간 불러오는 중…";
+  let info = null;
+  try {
+    await loadGoogleMaps();
+    info = await fetchOpeningHours(item.place_name + (item.address ? " " + item.address : ""), item.lat, item.lng, item.day_date || dayDate(item.day_index), fmtTime(item.start_time));
+  } catch (_) {}
+  btn.style.display = "none";
+  box.style.display = "";
+  if (!info || (!info.weekdayText.length && !info.status)) {
+    box.innerHTML = '<div class="hours-box"><div class="hours-msg">구글에 등록된 영업시간이 없어요.</div></div>';
+    return;
+  }
+  const date = item.day_date || dayDate(item.day_index);
+  const wd = new Date(date + "T00:00:00").getDay(); // 0=일
+  const lineIdx = (wd + 6) % 7; // weekday_text는 월요일부터 시작
+  let verdict = "";
+  if (info.status === "CLOSED_PERMANENTLY") verdict = '<div class="hours-verdict bad">⚠️ 폐업한 곳으로 나와요. 다른 장소로 바꾸는 걸 추천해요</div>';
+  else if (info.status === "CLOSED_TEMPORARILY") verdict = '<div class="hours-verdict bad">⚠️ 임시 휴업 중으로 나와요</div>';
+  else if (info.openAt === false) verdict = `<div class="hours-verdict bad">⚠️ ${fmtDate(date)}${item.start_time ? " " + fmtTime(item.start_time) : ""}에는 영업하지 않아요</div>`;
+  else if (info.openAt === true) verdict = `<div class="hours-verdict ok">✅ ${fmtDate(date)} ${fmtTime(item.start_time)}에 영업 중이에요</div>`;
+  box.innerHTML = `<div class="hours-box">
+    ${verdict}
+    ${info.weekdayText.map((t, i) => `<div class="hours-line${i === lineIdx ? " today" : ""}">${escapeHtml(t)}</div>`).join("")}
+    <div class="hours-note">공휴일(예: 12/25, 1/1) 특별 영업시간은 날짜가 가까워져야 반영될 수 있어요.</div>
+  </div>`;
 }
 
 // 일정 항목을 후보(위시리스트)로 되돌린다(promote의 반대). 서버가 trip_candidates에 옮기고 일정에서 삭제한다.
@@ -1873,6 +1918,16 @@ function renderBudgetScreen() {
   const pct = budget && budget > 0 ? Math.min(100, Math.round((total / budget) * 100)) : 0;
   const over = budget != null && remaining < 0;
 
+  // 외화 여행이면 원화 환산을 함께 보여준다. 환율은 비동기로 받아(12시간 캐시) 도착하면 다시 그린다.
+  const rate = currency !== "KRW" && A.fx && A.fx.cur === currency ? A.fx.rate : null;
+  if (currency !== "KRW" && !rate && !(A.fx && A.fx.cur === currency && A.fx.failed)) {
+    fetchFxRate(currency).then((r) => {
+      A.fx = r ? { cur: currency, rate: r } : { cur: currency, failed: true };
+      if (r && A.screen === "budget") renderBudgetScreen();
+    });
+  }
+  const krw = (n) => (rate ? `<div class="fx-sub">≈ ${fmtMoney(n * rate, "KRW")}</div>` : "");
+
   // 카테고리별 합계
   const byCat = {};
   for (const e of expenses) {
@@ -1909,7 +1964,7 @@ function renderBudgetScreen() {
               <div class="expense-title">${escapeHtml(e.title)}</div>
               <div class="expense-meta">${c.label} · ${dateLabel}</div>
             </div>
-            <div class="expense-amt">${fmtMoney(e.amount, currency)}</div>
+            <div class="expense-amt">${fmtMoney(e.amount, currency)}${krw(Number(e.amount) || 0)}</div>
           </div>`;
       }).join("")
     : '<div class="empty-state">아직 지출 기록이 없어요.<br>아래 버튼으로 지출을 추가해보세요.</div>';
@@ -1917,17 +1972,19 @@ function renderBudgetScreen() {
   const summaryTop = budget != null
     ? `
       <div class="budget-figures">
-        <div><div class="bf-label">예산</div><div class="bf-value">${fmtMoney(budget, currency)}</div></div>
-        <div><div class="bf-label">쓴 돈</div><div class="bf-value">${fmtMoney(total, currency)}</div></div>
-        <div><div class="bf-label">${over ? "초과" : "남은 돈"}</div><div class="bf-value" style="color:${over ? "var(--diff-del-badge-fg)" : "var(--text-primary)"}">${fmtMoney(Math.abs(remaining), currency)}</div></div>
+        <div><div class="bf-label">예산</div><div class="bf-value">${fmtMoney(budget, currency)}</div>${krw(budget)}</div>
+        <div><div class="bf-label">쓴 돈</div><div class="bf-value">${fmtMoney(total, currency)}</div>${krw(total)}</div>
+        <div><div class="bf-label">${over ? "초과" : "남은 돈"}</div><div class="bf-value" style="color:${over ? "var(--diff-del-badge-fg)" : "var(--text-primary)"}">${fmtMoney(Math.abs(remaining), currency)}</div>${krw(Math.abs(remaining))}</div>
       </div>
       <div class="budget-bar"><div class="budget-bar-fill" style="width:${pct}%;background:${over ? "var(--diff-del-badge-fg)" : "var(--day-1)"}"></div></div>
       <div class="budget-bar-caption">${over ? `예산보다 ${fmtMoney(Math.abs(remaining), currency)} 더 썼어요` : `${pct}% 사용`}</div>`
     : `
       <div class="budget-figures">
-        <div><div class="bf-label">쓴 돈</div><div class="bf-value">${fmtMoney(total, currency)}</div></div>
+        <div><div class="bf-label">쓴 돈</div><div class="bf-value">${fmtMoney(total, currency)}</div>${krw(total)}</div>
       </div>
       <div class="budget-bar-caption">예산을 설정하면 남은 돈을 추적할 수 있어요.</div>`;
+
+  const fxCaption = rate ? `<div class="fx-caption">1 ${currency} ≈ ${fmtMoney(rate, "KRW")} · 실시간 환율 기준 참고값</div>` : "";
 
   el("budgetInner").innerHTML = `
     <div class="budget-card">
@@ -1936,6 +1993,7 @@ function renderBudgetScreen() {
         <button type="button" class="btn btn-outline" id="editBudgetBtn" style="padding:6px 10px;font-size:12px">예산 설정</button>
       </div>
       ${summaryTop}
+      ${fxCaption}
     </div>
 
     ${catRows ? `<div class="budget-section"><div class="budget-section-title">카테고리별</div>${catRows}</div>` : ""}
@@ -2020,7 +2078,7 @@ function openExpenseSheet({ mode, expense }) {
       <div style="display:flex;gap:10px">
         <div style="flex:2">
           <div class="field-label">금액 (${t.currency || "KRW"})</div>
-          <input type="number" inputmode="numeric" min="0" class="field-input" id="expAmountInput" placeholder="0" value="${isEdit ? Number(expense.amount) : ""}">
+          <input type="number" inputmode="decimal" step="any" min="0" class="field-input" id="expAmountInput" placeholder="0" value="${isEdit ? Number(expense.amount) : ""}">
         </div>
         <div style="flex:1.4">
           <div class="field-label">카테고리</div>
@@ -2116,7 +2174,7 @@ function openAiEditSheet() {
         .map((i) => ({ id: i.id, day: i.day_index, name: i.place_name, category: i.category, start_time: fmtTime(i.start_time), notes: i.notes || "" }));
       const { operations } = await apiFetch("/api/itinerary/edit", {
         method: "POST",
-        body: JSON.stringify({ city: t.city, country: t.country, days: daysCount(), request_text: reqText, itinerary })
+        body: JSON.stringify({ city: t.city, country: t.country, days: daysCount(), start_date: t.start_date, request_text: reqText, itinerary })
       });
       if (!operations || operations.length === 0) {
         el("aiEditLoading").style.display = "none";
@@ -2127,13 +2185,13 @@ function openAiEditSheet() {
       // 추가/수정 op의 장소 좌표를 resolve (AI 생성 흐름과 동일)
       el("aiEditPhrase").textContent = "장소 위치를 확인하는 중...";
       await loadGoogleMaps().catch(() => {});
-      let cityCenter = null;
-      try { cityCenter = await geocodeCity(`${t.city} ${t.country || ""}`); } catch (_) {}
-      for (const op of operations) {
-        if ((op.action === "add" || op.action === "update") && op.name && window.google && google.maps) {
-          const loc = await textSearchPlace(`${op.name} ${t.city}`, cityCenter);
+      const placeOps = operations.filter((op) => (op.action === "add" || op.action === "update") && op.name);
+      if (placeOps.length && window.google && google.maps) {
+        const locs = await resolvePlaces(placeOps, { city: t.city, country: t.country });
+        placeOps.forEach((op, i) => {
+          const loc = locs[i];
           if (loc) { op._lat = loc.lat; op._lng = loc.lng; op._address = loc.address; }
-        }
+        });
       }
       closeSheet();
       openAiDiffSheet(operations, reqText);

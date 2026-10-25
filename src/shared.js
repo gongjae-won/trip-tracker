@@ -43,10 +43,14 @@ const EXPENSE_CATEGORIES = {
 
 const CURRENCIES = ["KRW", "JPY", "USD", "EUR", "THB", "VND", "TWD", "CNY", "GBP"];
 
+// 원·엔·동은 소수점이 없고, 유로·달러 등은 센트까지(€12.50) 보여준다. 정수 금액은 소수점 없이(€12).
+const ZERO_DECIMAL_CURRENCIES = ["KRW", "JPY", "VND", "TWD"];
 function fmtMoney(amount, currency) {
   const n = Number(amount) || 0;
+  const cur = currency || "KRW";
+  const frac = ZERO_DECIMAL_CURRENCIES.includes(cur) || Number.isInteger(n) ? 0 : 2;
   try {
-    return new Intl.NumberFormat("ko-KR", { style: "currency", currency: currency || "KRW", maximumFractionDigits: 0 }).format(n);
+    return new Intl.NumberFormat("ko-KR", { style: "currency", currency: cur, minimumFractionDigits: frac, maximumFractionDigits: frac }).format(n);
   } catch (_) {
     return n.toLocaleString("ko-KR") + " " + (currency || "");
   }
@@ -150,7 +154,8 @@ function haversineKm(a, b) {
 }
 // cityCenter로 location bias를 줘도 구글 텍스트 검색은 "약한 힌트"일 뿐이라, 흔한 이름(카페 등)은
 // 엉뚱한 지역의 동명 장소로 잡힐 수 있다. 그래서 결과가 도시 중심에서 너무 멀면(120km) 버린다.
-function textSearchPlace(query, cityCenter) {
+// 장소가 많으면 구글이 OVER_QUERY_LIMIT로 거절하므로 잠깐 쉬었다가 몇 번 다시 시도한다.
+function textSearchPlace(query, cityCenter, attempt = 0, maxKm = 120) {
   return new Promise((resolve) => {
     const request = { query };
     if (cityCenter) {
@@ -158,16 +163,103 @@ function textSearchPlace(query, cityCenter) {
       request.radius = 60000;
     }
     getPlacesService().textSearch(request, (results, status) => {
+      if (status === google.maps.places.PlacesServiceStatus.OVER_QUERY_LIMIT && attempt < 4) {
+        setTimeout(() => textSearchPlace(query, cityCenter, attempt + 1, maxKm).then(resolve), 600 * (attempt + 1));
+        return;
+      }
       if (status === google.maps.places.PlacesServiceStatus.OK && results && results[0]) {
         const r = results[0];
         const loc = { lat: r.geometry.location.lat(), lng: r.geometry.location.lng() };
-        if (cityCenter && haversineKm(cityCenter, loc) > 120) return resolve(null);
+        if (cityCenter && haversineKm(cityCenter, loc) > maxKm) return resolve(null);
         resolve({ ...loc, address: r.formatted_address || "" });
       } else {
         resolve(null);
       }
     });
   });
+}
+
+// AI가 만든 장소 목록의 좌표를 찾는다. 예전엔 트립 도시 하나를 중심으로 검색해서, '스페인 남부'처럼 넓은
+// 지역(중심이 마드리드 근처로 잡힘)이나 세비야·그라나다를 오가는 다도시 여행이면 120km 필터에 걸려 좌표가
+// 전부 버려졌다. 이제 장소마다 AI가 준 city를 중심으로 검색하고(도시별 지오코딩은 한 번만), 현지 공식
+// 명칭(search_query)으로 먼저 찾은 뒤 실패하면 한국어 이름으로 다시 찾는다.
+// places: [{ name, city?, search_query? }] → 같은 순서의 [{lat,lng,address} | null]
+async function resolvePlaces(places, { city, country }) {
+  const centers = new Map(); // 도시명 -> Promise<center|null>
+  const centerOf = (c) => {
+    const key = (c || city || "").trim();
+    if (!centers.has(key)) centers.set(key, geocodeCity(`${key} ${country || ""}`.trim()).catch(() => null));
+    return centers.get(key);
+  };
+  const resolveOne = async (p) => {
+    const placeCity = (p.city || city || "").trim();
+    const center = await centerOf(placeCity);
+    // 장소별 도시를 알면 40km로 좁힌다. AI가 지어낸 식당명이 옆 도시의 비슷한 가게로 잘못 찍히는 것보다
+    // 핀이 없는 편이 낫다(실측: 그라나다 타파스바가 네르하로, 론다 식당이 말라가로 찍혔었다).
+    const maxKm = p.city ? 40 : 120;
+    let loc = null;
+    if (p.search_query) loc = await textSearchPlace(p.search_query, center, 0, maxKm);
+    if (!loc) loc = await textSearchPlace(`${p.name} ${placeCity}`, center, 0, maxKm);
+    return loc;
+  };
+  // 13일 일정이면 장소가 60개 가까이 된다. 한꺼번에 쏘면 속도 제한에 걸리니 4개씩 동시에 처리한다.
+  const out = new Array(places.length).fill(null);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(4, places.length) }, async () => {
+    while (next < places.length) {
+      const i = next++;
+      out[i] = await resolveOne(places[i]);
+    }
+  }));
+  return out;
+}
+
+// 구글 영업시간. 장소명+좌표로 place_id를 찾고 opening_hours를 받는다. date(YYYY-MM-DD)/time(HH:MM)을
+// 주면 그 시각(장소 현지 시간 기준)에 영업 중인지도 판정한다. 공휴일 특별 영업은 날짜가 가까워야 반영된다.
+// 반환: null(못 찾음) | { weekdayText:[...], openAt:true|false|null, status }
+function fetchOpeningHours(name, lat, lng, date, time) {
+  return new Promise((resolve) => {
+    const svc = getPlacesService();
+    const req = { query: name, fields: ["place_id"] };
+    if (lat != null && lng != null) req.locationBias = { center: { lat, lng }, radius: 500 };
+    svc.findPlaceFromQuery(req, (res, st) => {
+      if (st !== google.maps.places.PlacesServiceStatus.OK || !res || !res[0]) return resolve(null);
+      svc.getDetails({ placeId: res[0].place_id, fields: ["opening_hours", "utc_offset_minutes", "business_status"] }, (p, st2) => {
+        if (st2 !== google.maps.places.PlacesServiceStatus.OK || !p) return resolve(null);
+        const oh = p.opening_hours;
+        let openAt = null;
+        if (oh && date && time && p.utc_offset_minutes != null) {
+          const [y, m, d] = date.split("-").map(Number);
+          const [hh, mm] = time.split(":").map(Number);
+          // 장소 현지 시각 → 절대 시각(UTC)으로 바꿔 isOpen에 넘긴다(폰이 한국 시간대여도 맞게).
+          const when = new Date(Date.UTC(y, m - 1, d, hh, mm) - p.utc_offset_minutes * 60000);
+          try { openAt = oh.isOpen(when); } catch (_) { openAt = null; }
+          if (openAt === undefined) openAt = null;
+        }
+        resolve({ weekdayText: (oh && oh.weekday_text) || [], openAt, status: p.business_status || "" });
+      });
+    });
+  });
+}
+
+// 환율(1 from = rate to). open.er-api.com(무료, 키 불필요, CORS 허용)을 12시간 캐시한다. 실패하면 null.
+async function fetchFxRate(from, to = "KRW") {
+  if (!from || from === to) return null;
+  const key = `tf_fx_${from}_${to}`;
+  try {
+    const c = JSON.parse(localStorage.getItem(key) || "null");
+    if (c && Date.now() - c.t < 12 * 3600 * 1000) return c.rate;
+  } catch (_) {}
+  try {
+    const res = await fetch(`https://open.er-api.com/v6/latest/${from}`);
+    const data = await res.json();
+    const rate = data && data.rates && data.rates[to];
+    if (!rate) return null;
+    try { localStorage.setItem(key, JSON.stringify({ t: Date.now(), rate })); } catch (_) {}
+    return rate;
+  } catch (_) {
+    return null;
+  }
 }
 
 // ---- 날씨 (Open-Meteo, 무료/키 불필요) ----
@@ -186,8 +278,16 @@ function weatherEmoji(code) {
   return "☁️";
 }
 // start~end(YYYY-MM-DD) 사이 일자별 날씨를 { date: {code, tmax, tmin} }로 반환. 실패/예보없음이면 {}.
+// Open-Meteo 예보는 오늘-89일 ~ 오늘+15일만 받는다. 범위를 하나라도 벗어나면 요청 전체가 400이라
+// (예: 출발 10일 전에 13일짜리 여행 조회) 범위 안 날짜까지 다 비었었다 → 범위로 잘라서 요청한다.
 async function fetchWeatherRange(lat, lng, start, end) {
   if (lat == null || lng == null) return {};
+  const iso = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  const lo = new Date(); lo.setDate(lo.getDate() - 89);
+  const hi = new Date(); hi.setDate(hi.getDate() + 15);
+  if (start < iso(lo)) start = iso(lo);
+  if (end > iso(hi)) end = iso(hi);
+  if (start > end) return {};
   try {
     const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lng}` +
       `&daily=weather_code,temperature_2m_max,temperature_2m_min&timezone=auto&start_date=${start}&end_date=${end}`;
@@ -205,13 +305,66 @@ async function fetchWeatherRange(lat, lng, start, end) {
     return {};
   }
 }
+// 예보 범위(16일) 밖 날짜용 평년값: 최근 4년 같은 날짜의 실측(Open-Meteo archive)을 평균낸다.
+// dates: ['YYYY-MM-DD', ...] → { date: {code, tmax, tmin, src:"clim"} }. 30일 캐시. 실패하면 {}.
+async function fetchClimateNormals(lat, lng, dates) {
+  if (lat == null || lng == null || !dates.length) return {};
+  const sorted = [...dates].sort();
+  const start = sorted[0], end = sorted[sorted.length - 1];
+  const key = `tf_clim_${lat.toFixed(2)}_${lng.toFixed(2)}_${start}_${end}`;
+  try {
+    const c = JSON.parse(localStorage.getItem(key) || "null");
+    if (c && Date.now() - c.t < 30 * 86400000) return c.data;
+  } catch (_) {}
+  // 2/29처럼 다른 해에 없는 날짜는 2/28로 당긴다.
+  const shift = (d, k) => {
+    const y = +d.slice(0, 4) - k;
+    const md = d.slice(5) === "02-29" ? "02-28" : d.slice(5);
+    return `${y}-${md}`;
+  };
+  const thisYear = new Date().getFullYear();
+  const back = Math.max(1, +start.slice(0, 4) - thisYear + 1); // 올해 날짜는 아직 실측이 없을 수 있어 작년부터
+  const byMd = {}; // 'MM-DD' -> [{tmax,tmin,rain}]
+  await Promise.all([0, 1, 2, 3].map(async (i) => {
+    const k = back + i;
+    try {
+      const url = `https://archive-api.open-meteo.com/v1/archive?latitude=${lat}&longitude=${lng}` +
+        `&start_date=${shift(start, k)}&end_date=${shift(end, k)}` +
+        `&daily=temperature_2m_max,temperature_2m_min,precipitation_sum&timezone=auto`;
+      const d = (await (await fetch(url)).json()).daily;
+      if (!d || !d.time) return;
+      d.time.forEach((t, j) => {
+        if (d.temperature_2m_max[j] == null) return;
+        (byMd[t.slice(5)] = byMd[t.slice(5)] || []).push({
+          tmax: d.temperature_2m_max[j], tmin: d.temperature_2m_min[j], rain: d.precipitation_sum[j] || 0
+        });
+      });
+    } catch (_) {}
+  }));
+  const out = {};
+  for (const date of dates) {
+    const md = date.slice(5) === "02-29" ? "02-28" : date.slice(5);
+    const rows = byMd[md];
+    if (!rows || !rows.length) continue;
+    const avg = (f) => rows.reduce((s, r) => s + r[f], 0) / rows.length;
+    const rainyShare = rows.filter((r) => r.rain >= 1).length / rows.length;
+    // 비 온 해의 비율로 대표 아이콘을 고른다(평년값이라 '맑음/흐림'까지는 구분하지 않는다).
+    const code = rainyShare >= 0.5 ? 61 : rainyShare >= 0.25 ? 51 : 1;
+    out[date] = { code, tmax: avg("tmax"), tmin: avg("tmin"), src: "clim" };
+  }
+  if (Object.keys(out).length) {
+    try { localStorage.setItem(key, JSON.stringify({ t: Date.now(), data: out })); } catch (_) {}
+  }
+  return out;
+}
+
 function weatherLabel(w) {
   if (!w) return "";
   const emoji = w.code != null ? weatherEmoji(w.code) : "";
   const hi = w.tmax != null ? `${Math.round(w.tmax)}°` : "";
   const lo = w.tmin != null ? `${Math.round(w.tmin)}°` : "";
   const temp = hi && lo ? `${hi}/${lo}` : (hi || lo);
-  return [emoji, temp].filter(Boolean).join(" ");
+  return [w.src === "clim" ? "평년" : "", emoji, temp].filter(Boolean).join(" ");
 }
 
 function loadGoogleMaps() {
@@ -220,10 +373,19 @@ function loadGoogleMaps() {
     if (window.google && window.google.maps) return resolve(window.google.maps);
     const key = window.GOOGLE_MAPS_API_KEY;
     if (!key) return reject(new Error("GOOGLE_MAPS_API_KEY가 설정되지 않았습니다 (config.js 확인)"));
-    window.__gmapsCallback = () => resolve(window.google.maps);
+    // loading=async 모드에선 콜백 시점에 핵심 클래스(google.maps.Map 등)가 아직 안 붙어 있을 수 있다
+    // (캐시가 빈 첫 접속에서 'google.maps.Map is not a constructor' 재현). 쓰는 라이브러리를 명시적으로 기다린다.
+    window.__gmapsCallback = () => {
+      const g = window.google.maps;
+      if (typeof g.importLibrary !== "function") return resolve(g);
+      Promise.all(["maps", "marker", "places", "routes", "geocoding"].map((lib) => g.importLibrary(lib)))
+        .then(() => resolve(g), reject);
+    };
     const script = document.createElement("script");
     // loading=async: 구글 권장 파라미터. 지도 라이브러리 부트스트랩이 메인스레드를 덜 막게 한다.
-    script.src = `https://maps.googleapis.com/maps/api/js?key=${key}&libraries=places&language=ko&region=KR&loading=async&callback=__gmapsCallback`;
+    // region은 지정하지 않는다. 예전엔 region=KR 고정이라 해외 여행에서도 자동완성·지오코딩이 한국 쪽으로
+    // 쏠렸다. 지정하지 않으면 접속 위치를 기준으로 하고, 좌표 검색은 도시 중심 location bias를 따로 준다.
+    script.src = `https://maps.googleapis.com/maps/api/js?key=${key}&libraries=places&language=ko&loading=async&callback=__gmapsCallback`;
     script.onerror = () => reject(new Error("Google Maps 스크립트 로드 실패"));
     document.head.appendChild(script);
   });
