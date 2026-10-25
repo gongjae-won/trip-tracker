@@ -109,7 +109,7 @@ function initials(name) {
 // 장소 입력창에 Places 자동완성을 붙인다. 목록에서 실제로 골라야 위경도가 확정되고, 그냥 타이핑만
 // 하면 텍스트만 저장돼 지도 핀 없이 표시된다(index.js/trip.js 공용).
 function attachPlaceAutocomplete(input, onPick) {
-  if (!input || !(window.google && google.maps && google.maps.places)) return;
+  if (!input || !mapsReady()) return;
   const ac = new google.maps.places.Autocomplete(input, { fields: ["name", "formatted_address", "geometry"] });
   ac.addListener("place_changed", () => {
     const place = ac.getPlace();
@@ -242,6 +242,19 @@ function fetchOpeningHours(name, lat, lng, date, time) {
   });
 }
 
+// 구글 지도 앱(폰에 있으면 앱, 없으면 웹)에서 이 장소까지 길찾기를 연다. 앱 안 경로는 보여주기용이라
+// 해외에서 실제로 걸어가거나 버스를 탈 땐 구글 지도 내비가 필요하다. 출발 지점은 비워 둬 '현재 위치'가 된다.
+// from(직전 일정)이 있으면 거리로 이동수단을 고른다: 1.5km 미만 도보, 그 이상 대중교통.
+function googleNavUrl(item, from) {
+  const dest = item.lat != null && item.lng != null
+    ? `${item.lat},${item.lng}`
+    : encodeURIComponent([item.place_name, item.address].filter(Boolean).join(" "));
+  let mode = "";
+  if (item.category === "transit") mode = "transit";
+  else if (from && from.lat != null && item.lat != null) mode = haversineKm(from, item) < 1.5 ? "walking" : "transit";
+  return `https://www.google.com/maps/dir/?api=1&destination=${dest}${mode ? "&travelmode=" + mode : ""}`;
+}
+
 // 환율(1 from = rate to). open.er-api.com(무료, 키 불필요, CORS 허용)을 12시간 캐시한다. 실패하면 null.
 async function fetchFxRate(from, to = "KRW") {
   if (!from || from === to) return null;
@@ -369,19 +382,27 @@ function weatherLabel(w) {
   return [w.src === "clim" ? "평년" : "", emoji, temp].filter(Boolean).join(" ");
 }
 
+// 지도 클래스까지 다 붙었는지. loading=async 모드에선 스크립트가 google.maps 객체를 먼저 만들고 Map 등은
+// 나중에 붙인다. 예전엔 'google.maps가 있으면 준비됨'으로 봐서, 트립 데이터가 지도보다 먼저 오면
+// new google.maps.Map에서 에러가 나고 그 화면의 일정 카드 렌더링까지 중간에 멈췄다(느린 망에서 재현).
+function mapsReady() {
+  return !!window.__gmapsReady;
+}
+
 function loadGoogleMaps() {
   if (window.__gmapsPromise) return window.__gmapsPromise;
   window.__gmapsPromise = new Promise((resolve, reject) => {
-    if (window.google && window.google.maps) return resolve(window.google.maps);
+    if (mapsReady()) return resolve(window.google.maps);
     const key = window.GOOGLE_MAPS_API_KEY;
     if (!key) return reject(new Error("GOOGLE_MAPS_API_KEY가 설정되지 않았습니다 (config.js 확인)"));
     // loading=async 모드에선 콜백 시점에 핵심 클래스(google.maps.Map 등)가 아직 안 붙어 있을 수 있다
     // (캐시가 빈 첫 접속에서 'google.maps.Map is not a constructor' 재현). 쓰는 라이브러리를 명시적으로 기다린다.
     window.__gmapsCallback = () => {
       const g = window.google.maps;
-      if (typeof g.importLibrary !== "function") return resolve(g);
+      const ready = () => { window.__gmapsReady = true; resolve(g); };
+      if (typeof g.importLibrary !== "function") return ready();
       Promise.all(["maps", "marker", "places", "routes", "geocoding"].map((lib) => g.importLibrary(lib)))
-        .then(() => resolve(g), reject);
+        .then(ready, reject);
     };
     const script = document.createElement("script");
     // loading=async: 구글 권장 파라미터. 지도 라이브러리 부트스트랩이 메인스레드를 덜 막게 한다.

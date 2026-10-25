@@ -455,7 +455,7 @@ function ensureMapCanvas() {
   return A.map;
 }
 function attachMapTo(container) {
-  if (!window.google || !window.google.maps) return;
+  if (!mapsReady()) return;
   ensureMapCanvas();
   container.appendChild(A.mapDiv);
   google.maps.event.trigger(A.map, "resize");
@@ -537,30 +537,67 @@ function chunkRoutePoints(pts) {
 // Directions 결과 캐시. 예전엔 일차를 전환하거나 지도 필터를 바꿀 때마다(이미 본 날이어도) 같은 경로를
 // 매번 Directions API로 다시 받아, 경로선이 네트워크 왕복 뒤에야 그려지고 API 비용도 들었다. 좌표
 // 시퀀스를 키로 결과를 캐시해 재방문은 즉시 그린다. 일정이 편집/재정렬되면 좌표가 바뀌어 키가 달라지므로
-// 자동으로 캐시 미스가 나 stale 걱정이 없다(travelMode는 DRIVING 고정이라 키에서 생략).
+// 자동으로 캐시 미스가 나 stale 걱정이 없다(구간별 이동수단도 좌표로 정해지므로 키에 따로 넣지 않는다).
 const _routeCache = new Map();
 const ROUTE_CACHE_MAX = 60;
 function routeCacheKey(pts) {
   return pts.map((p) => p.lat.toFixed(5) + "," + p.lng.toFixed(5)).join(";");
 }
-// 캐시됐거나 방금 받은 Directions 결과들을 지도에 그린다(경로선 + 선택적 구간 시간 라벨).
-function renderRouteResults(results, color, opts) {
-  results.forEach((result) => {
+
+// 직선거리 1.5km(도보 약 20분) 미만 구간은 도보로 그린다. 예전엔 전부 DRIVING이라 그라나다 구시가지처럼
+// 걸어 다니는 동선이 일방통행·순환도로를 따라 크게 돌아가게 그려졌다.
+const WALK_MAX_KM = 1.5;
+function legMode(a, b) {
+  return haversineKm(a, b) < WALK_MAX_KM ? "WALKING" : "DRIVING";
+}
+// 연속 구간을 같은 이동수단끼리 묶는다: [{ mode, pts:[...] }]. 묶음 경계 지점은 양쪽에 다 들어가 선이 이어진다.
+function splitRouteRuns(pts) {
+  const runs = [];
+  for (let i = 0; i < pts.length - 1; i++) {
+    const mode = legMode(pts[i], pts[i + 1]);
+    const last = runs[runs.length - 1];
+    if (last && last.mode === mode) last.pts.push(pts[i + 1]);
+    else runs.push({ mode, pts: [pts[i], pts[i + 1]] });
+  }
+  return runs;
+}
+
+// 캐시됐거나 방금 받은 경로 묶음들을 지도에 그린다. 도보는 점선, 차는 실선. Directions가 실패한 묶음
+// (한국은 구글 길찾기 미지원이라 항상 실패)은 result 없이 path만 있어 그 구간만 직선으로 그린다.
+function renderRouteResults(segments, color, opts) {
+  const opacity = opts.opacity || 0.95;
+  const dotted = (weight) => ({
+    strokeOpacity: 0,
+    icons: [{ icon: { path: google.maps.SymbolPath.CIRCLE, scale: weight, fillColor: color, fillOpacity: opacity, strokeOpacity: 0 }, offset: "0", repeat: "9px" }]
+  });
+  segments.forEach((seg) => {
+    const walking = seg.mode === "WALKING";
+    if (!seg.result) {
+      const line = new google.maps.Polyline({
+        path: seg.path, strokeColor: color, strokeWeight: 3, strokeOpacity: opacity * 0.9, map: A.map,
+        ...(walking ? dotted(2) : {})
+      });
+      A.mapRenderers.push(line);
+      return;
+    }
     const dr = new google.maps.DirectionsRenderer({
       map: A.map,
       suppressMarkers: true,
-      polylineOptions: { strokeColor: color, strokeWeight: 3.5, strokeOpacity: opts.opacity || 0.95 }
+      preserveViewport: true,
+      polylineOptions: walking
+        ? { strokeColor: color, strokeWeight: 3.5, ...dotted(2.2) }
+        : { strokeColor: color, strokeWeight: 3.5, strokeOpacity: opacity }
     });
-    dr.setDirections(result);
+    dr.setDirections(seg.result);
     A.mapRenderers.push(dr);
     if (opts.withLabels) {
-      result.routes[0].legs.forEach((leg) => {
+      seg.result.routes[0].legs.forEach((leg) => {
         const mid = leg.steps[Math.floor(leg.steps.length / 2)]?.start_location || leg.start_location;
         const label = new google.maps.Marker({
           position: mid,
           map: A.map,
           icon: { url: "data:image/svg+xml;charset=UTF-8," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"></svg>"'), scaledSize: new google.maps.Size(1, 1) },
-          label: { text: `차 ${leg.duration.text.replace("분", "분").replace(" ", "")}`, color: "#6E6754", fontSize: "10px", fontWeight: "700", className: "seg-label" }
+          label: { text: `${walking ? "도보" : "차"} ${leg.duration.text.replace(" ", "")}`, color: "#6E6754", fontSize: "10px", fontWeight: "700", className: "seg-label" }
         });
         A.mapMarkers.push(label);
       });
@@ -575,33 +612,40 @@ async function drawRoute(items, color, opts = {}) {
   // 캐시 히트: 네트워크 없이 즉시 그린다(동기 실행이라 세대 경쟁 없음).
   const key = routeCacheKey(pts);
   const cached = _routeCache.get(key);
-  if (cached) { renderRouteResults(cached, color, opts); return cached[0]; }
+  if (cached) { renderRouteResults(cached, color, opts); return cached; }
 
   // 이 렌더의 세대를 기억해둔다. Directions 응답은 수백 ms 뒤에 오는데, 그 사이 사용자가 일차를
   // 바꾸면 clearMapOverlays가 세대를 올린다. 그때 그리면 이전 일차 경로가 새 화면에 남는다.
   const gen = A.mapGen;
-  try {
-    const ds = new google.maps.DirectionsService();
-    const results = await Promise.all(chunkRoutePoints(pts).map((chunk) => ds.route({
-      origin: { lat: chunk[0].lat, lng: chunk[0].lng },
-      destination: { lat: chunk[chunk.length - 1].lat, lng: chunk[chunk.length - 1].lng },
-      waypoints: chunk.slice(1, -1).map((p) => ({ location: { lat: p.lat, lng: p.lng }, stopover: true })),
-      travelMode: google.maps.TravelMode.DRIVING
-    })));
-    // 결과는 화면과 무관하게 캐시해둔다(세대가 바뀌었어도 다음 방문에 재사용 가능).
-    _routeCache.set(key, results);
+  const ds = new google.maps.DirectionsService();
+  const jobs = splitRouteRuns(pts).flatMap((run) => chunkRoutePoints(run.pts).map((chunk) => ({ mode: run.mode, chunk })));
+  // 묶음마다 따로 요청하고, 실패한 묶음만 직선으로 대체한다(예전엔 하나만 실패해도 하루 전체가 직선).
+  let anyFailed = false;
+  const segments = await Promise.all(jobs.map(async ({ mode, chunk }) => {
+    const path = chunk.map((p) => ({ lat: p.lat, lng: p.lng }));
+    try {
+      const result = await ds.route({
+        origin: path[0],
+        destination: path[path.length - 1],
+        waypoints: path.slice(1, -1).map((location) => ({ location, stopover: true })),
+        travelMode: google.maps.TravelMode[mode]
+      });
+      return { mode, result, path };
+    } catch (err) {
+      anyFailed = true;
+      return { mode, result: null, path };
+    }
+  }));
+  if (anyFailed) console.warn("[drawRoute] 일부 구간 Directions 실패 → 그 구간은 직선으로 대체");
+  // 결과는 화면과 무관하게 캐시해둔다(세대가 바뀌었어도 다음 방문에 재사용 가능). 단, 실패가 섞인 결과는
+  // 일시적 오류일 수 있어 캐시하지 않는다(한국처럼 항상 실패하는 곳은 매번 다시 요청하지만 직선은 바로 그려진다).
+  if (!anyFailed) {
+    _routeCache.set(key, segments);
     if (_routeCache.size > ROUTE_CACHE_MAX) _routeCache.delete(_routeCache.keys().next().value);
-    if (gen !== A.mapGen) return null; // 기다리는 사이 화면이 바뀌었다 → 그리지 않고 버림
-
-    renderRouteResults(results, color, opts);
-    return results[0];
-  } catch (err) {
-    console.warn("[drawRoute] Directions 실패, 직선으로 대체:", err.message);
-    if (gen !== A.mapGen) return null;
-    const line = new google.maps.Polyline({ path: pts.map((p) => ({ lat: p.lat, lng: p.lng })), strokeColor: color, strokeWeight: 3, strokeOpacity: opts.opacity || 0.9, map: A.map });
-    A.mapRenderers.push(line);
-    return null;
   }
+  if (gen !== A.mapGen) return null; // 기다리는 사이 화면이 바뀌었다 → 그리지 않고 버림
+  renderRouteResults(segments, color, opts);
+  return segments;
 }
 
 // ---------------- 일정 편집 화면 ----------------
@@ -695,7 +739,7 @@ function renderEditScreen() {
   }
 
   clearMapOverlays();
-  if (window.google && window.google.maps) {
+  if (mapsReady()) {
     const { bounds, any } = placeMarkers(items, { onClick: (it) => { document.getElementById("card-" + it.id)?.scrollIntoView({ block: "center", behavior: "smooth" }); } });
     drawRoute(items, dc.base, {});
     // 후보 시트가 열려 있으면 지도 뷰는 후보 핀 기준(showCandidateMarkers)이 잡는다.
@@ -747,6 +791,7 @@ function renderItemCard(item, orderNum) {
         <span class="pname" style="${skipped ? "text-decoration:line-through;color:var(--text-placeholder)" : ""}">${escapeHtml(item.place_name)}</span>
         ${itemBadge(item)}
         ${item.status === "visited" ? '<span class="badge" style="background:' + dc.tint + ';color:' + dc.base + '">방문 완료 ✓</span>' : ""}
+        ${item.lat == null && !autoManaged ? '<span class="badge badge-nopin" title="⋯ → 수정하기에서 검색 목록으로 골라주세요">📍 위치 없음</span>' : ""}
       </div>
       <div class="meta">${metaParts.join(" · ") || "시간 미정"}</div>
       ${memoHtml}
@@ -869,7 +914,7 @@ function renderMapScreen() {
     chips.appendChild(chip);
   }
 
-  if (!window.google || !window.google.maps) return;
+  if (!mapsReady()) return;
   const bounds = new google.maps.LatLngBounds();
   let any = false;
 
@@ -920,6 +965,7 @@ function showMiniCard(item) {
       <div style="display:flex;align-items:center;gap:6px;margin-top:6px">
         <span class="status-pill" style="background:${stBg};color:${stFg}">${stLabel}</span>
         ${byText ? `<span style="font-size:10.5px;color:var(--text-muted)">${escapeHtml(byText)}</span>` : ""}
+        ${navLinkHtml(item, "nav-chip")}
       </div>
     </div>
     <button class="close">✕</button>
@@ -959,6 +1005,18 @@ function renderTodayScreen() {
   items.forEach((item) => wrap.appendChild(renderTimelineCard(item, dc, item.id === nextId)));
 
   el("addNowBtn").onclick = () => openPlaceFormSheet({ mode: "add", dayIndex, added: true });
+}
+
+// 같은 날 이 일정 바로 앞의(좌표 있는) 일정. 길찾기 이동수단(도보/대중교통)을 거리로 고를 때 쓴다.
+function prevPlaceOf(item) {
+  const list = itemsForDay(item.day_index);
+  const idx = list.findIndex((i) => i.id === item.id);
+  for (let k = idx - 1; k >= 0; k--) if (list[k].lat != null && list[k].lng != null) return list[k];
+  return null;
+}
+function navLinkHtml(item, className, text = "🧭 길찾기") {
+  if (item.lat == null && !item.place_name) return "";
+  return `<a class="${className}" href="${googleNavUrl(item, prevPlaceOf(item))}" target="_blank" rel="noopener">${text}</a>`;
 }
 
 function renderTimelineCard(item, dc, isNext) {
@@ -1003,6 +1061,7 @@ function renderTimelineCard(item, dc, isNext) {
       ${item.status === "planned" ? `
         <div class="timeline-actions">
           <button class="checkin-btn" style="background:${dc.base};color:#fff">체크인 ✓</button>
+          ${navLinkHtml(item, "nav-btn")}
           <button class="skip-btn">건너뛰기</button>
         </div>` : ""}
       ${item.status === "skipped" ? `<div style="margin-top:8px"><button class="undo-btn" style="border:none;background:none;color:${dc.base};font-size:11.5px;font-weight:700;cursor:pointer;padding:0">되돌리기</button></div>` : ""}
@@ -1078,7 +1137,7 @@ function clearCandidateMarkers() {
 
 function showCandidateMarkers() {
   clearCandidateMarkers();
-  if (!A.map || !(window.google && window.google.maps)) return;
+  if (!A.map || !mapsReady()) return;
   const cands = (A.tripState.candidates || []).filter((c) => c.lat != null && c.lng != null);
   if (!cands.length) return;
   const bounds = new google.maps.LatLngBounds();
@@ -1696,6 +1755,7 @@ function openItemActionSheet(item) {
     <div class="sheet-title">${escapeHtml(item.place_name)}</div>
     <div class="sheet-desc">이 일정을 수정하거나 삭제할 수 있어요.</div>
     <div style="display:flex;flex-direction:column;gap:10px;margin-top:14px">
+      ${navLinkHtml(item, "btn btn-outline nav-sheet-btn", "🧭 구글 지도로 길찾기")}
       ${item.category !== "transit" ? '<button type="button" class="btn btn-outline" id="itemActionHours" style="padding:14px;font-size:13px">🕒 영업시간 확인</button><div id="itemHoursBox" style="display:none"></div>' : ""}
       <button type="button" class="btn btn-outline" id="itemActionEdit" style="padding:14px;font-size:13px">✎ 수정하기</button>
       <button type="button" class="btn btn-outline" id="itemActionToCandidate" style="padding:14px;font-size:13px;color:#6a5cc9;border-color:#7C6FD6">⭐ 후보로 보내기</button>
@@ -1847,7 +1907,7 @@ function openPlaceFormSheet({ mode, dayIndex, item, added = false }) {
     renderPinHint();
   });
 
-  if (window.google && window.google.maps && google.maps.places) {
+  if (mapsReady()) {
     const ac = new google.maps.places.Autocomplete(input, { fields: ["name", "formatted_address", "geometry"] });
     ac.addListener("place_changed", () => {
       const place = ac.getPlace();
@@ -2186,7 +2246,7 @@ function openAiEditSheet() {
       el("aiEditPhrase").textContent = "장소 위치를 확인하는 중...";
       await loadGoogleMaps().catch(() => {});
       const placeOps = operations.filter((op) => (op.action === "add" || op.action === "update") && op.name);
-      if (placeOps.length && window.google && google.maps) {
+      if (placeOps.length && mapsReady()) {
         const locs = await resolvePlaces(placeOps, { city: t.city, country: t.country });
         placeOps.forEach((op, i) => {
           const loc = locs[i];
@@ -2398,7 +2458,7 @@ function renderRetroScreen() {
   });
 
   const mapItems = visited.filter((i) => i.lat != null && i.lng != null);
-  if (window.google && window.google.maps && mapItems.length) {
+  if (mapsReady() && mapItems.length) {
     el("retroMapWrap").style.display = "";
     attachMapTo(el("retroMapBox"));
     clearMapOverlays();
