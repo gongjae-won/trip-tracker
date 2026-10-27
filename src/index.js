@@ -335,12 +335,25 @@ async function generateAndSaveItinerary(trip, { city, country, style, requestTex
       place_name: it.name, address: loc?.address || "",
       lat: loc?.lat ?? null, lng: loc?.lng ?? null,
       start_time: it.start_time || null, duration_minutes: it.duration_minutes || null,
-      notes: it.notes || ""
+      notes: it.notes || "",
+      booking_status: it.reservation_needed ? "needed" : null
     };
   });
 
   setGenPhrase("일정을 마무리하는 중...");
   await apiFetch(`/api/trips/${trip.join_code}/items/batch`, { method: "POST", body: JSON.stringify({ items: resolved }) });
+
+  // 일차 이름: 그날 장소들 중 가장 많이 나온 도시(AI가 장소마다 city를 붙여 준다). 다도시 여행에서 Day 탭에 표시.
+  const labels = {};
+  for (const dayBlock of days || []) {
+    const counts = {};
+    for (const it of dayBlock.items || []) if (it.city) counts[it.city] = (counts[it.city] || 0) + 1;
+    const top = Object.entries(counts).sort((a, b) => b[1] - a[1])[0];
+    if (top) labels[dayBlock.day] = top[0];
+  }
+  if (Object.keys(labels).length) {
+    await apiFetch(`/api/trips/${trip.join_code}/day-labels`, { method: "PUT", body: JSON.stringify({ day_labels: labels }) }).catch(() => {});
+  }
 }
 
 el("createBtn").addEventListener("click", async () => {

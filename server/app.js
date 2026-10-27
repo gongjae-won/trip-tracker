@@ -10,7 +10,9 @@ const { getKmaDaily, getKmaHourly } = require("./kma");
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
 const ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY;
-const CLAUDE_MODEL = process.env.CLAUDE_MODEL || "claude-haiku-4-5-20251001";
+// 일정 생성(출력이 길다)·숙소 추천은 빠르고 저렴한 Haiku, 짧지만 판단이 중요한 AI 수정은 Sonnet.
+const CLAUDE_MODEL = process.env.CLAUDE_MODEL || "claude-haiku-5-5";
+const CLAUDE_MODEL_SMART = process.env.CLAUDE_MODEL_SMART || "claude-sonnet-5-5";
 
 if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
   console.warn(
@@ -197,7 +199,26 @@ async function getParticipant(tripId, clientId) {
   return data;
 }
 
-async function callClaude({ system, messages, tool, maxTokens = 1024 }) {
+// 구조화된 JSON 응답은 structured outputs(output_config.format)로 받는다. 예전엔 강제 tool_choice로
+// 받았는데 Sonnet 5.5는 그걸 거부(400)하고, auto로 바꾸면 Haiku 5.5가 가끔 도구 없이 글로 답했다(실측 ~20%).
+// structured outputs는 스키마에 맞는 JSON을 보장한다. 호출부는 그대로 tool.input_schema를 넘기면 된다.
+// thinking이 기본으로 켜진 모델이라 thinking 토큰도 max_tokens에 들어가므로 여유분을 더한다.
+const THINKING_HEADROOM = 4000;
+// structured outputs 스키마 제약: 모든 object에 additionalProperties:false, 숫자/길이 제약 미지원.
+function toStrictSchema(node) {
+  if (Array.isArray(node)) return node.map(toStrictSchema);
+  if (!node || typeof node !== "object") return node;
+  const out = {};
+  for (const [k, v] of Object.entries(node)) {
+    if (["minimum", "maximum", "minLength", "maxLength", "minItems", "maxItems", "multipleOf"].includes(k)) continue;
+    if (k === "properties") out.properties = Object.fromEntries(Object.entries(v).map(([pk, pv]) => [pk, toStrictSchema(pv)]));
+    else out[k] = toStrictSchema(v);
+  }
+  if (out.type === "object") out.additionalProperties = false;
+  return out;
+}
+async function callClaude({ system, messages, tool, maxTokens = 1024, model = CLAUDE_MODEL }) {
+  const budget = maxTokens + THINKING_HEADROOM;
   const res = await fetch("https://api.anthropic.com/v1/messages", {
     method: "POST",
     headers: {
@@ -206,12 +227,11 @@ async function callClaude({ system, messages, tool, maxTokens = 1024 }) {
       "anthropic-version": "2023-06-01"
     },
     body: JSON.stringify({
-      model: CLAUDE_MODEL,
-      max_tokens: maxTokens,
-      system,
+      model,
+      max_tokens: budget,
+      system: `${system}\n\n응답 형식: ${tool.description}`,
       messages,
-      tools: [tool],
-      tool_choice: { type: "tool", name: tool.name }
+      output_config: { format: { type: "json_schema", schema: toStrictSchema(tool.input_schema) } }
     })
   });
   if (!res.ok) {
@@ -220,11 +240,17 @@ async function callClaude({ system, messages, tool, maxTokens = 1024 }) {
   }
   const data = await res.json();
   if (data.stop_reason === "max_tokens") {
-    throw new Error(`Claude 응답이 max_tokens(${maxTokens})에서 잘렸습니다.`);
+    throw new Error(`Claude 응답이 max_tokens(${budget})에서 잘렸습니다.`);
   }
-  const toolUse = data.content.find((block) => block.type === "tool_use");
-  if (!toolUse) throw new Error("Claude 응답에 tool_use 블록이 없습니다.");
-  return toolUse.input;
+  if (data.stop_reason === "refusal") {
+    throw new Error("Claude가 이 요청에 답하지 않았어요. 요청 문구를 바꿔 다시 시도해주세요.");
+  }
+  const text = data.content.filter((b) => b.type === "text").map((b) => b.text).join("");
+  try {
+    return JSON.parse(text);
+  } catch (_) {
+    throw new Error("Claude 응답을 JSON으로 읽지 못했습니다.");
+  }
 }
 
 function nightsBetween(start, end) {
@@ -483,7 +509,8 @@ app.post("/api/itinerary/generate", async (req, res) => {
                         category: { type: "string", enum: ["tour", "food", "cafe", "shop", "transit"] },
                         start_time: { type: "string", description: "HH:MM, 24시간제" },
                         duration_minutes: { type: "integer" },
-                        notes: { type: "string" }
+                        notes: { type: "string" },
+                        reservation_needed: { type: "boolean", description: "입장권·공연·인기 식당처럼 사전 예약/예매가 필요하면 true" }
                       },
                       required: ["name", "city", "search_query", "category", "start_time"]
                     }
@@ -541,6 +568,7 @@ app.post("/api/itinerary/edit", async (req, res) => {
         }
       ],
       maxTokens: 3000,
+      model: CLAUDE_MODEL_SMART,
       tool: {
         name: "edit_itinerary",
         description: "자연어 요청에 따라 기존 일정에 대한 최소한의 편집(추가/수정/삭제) 목록을 반환한다.",
@@ -622,6 +650,8 @@ app.post("/api/trips/:code/items/batch", async (req, res) => {
         start_time: it.start_time || null,
         duration_minutes: it.duration_minutes || null,
         notes: it.notes || "",
+        booking_status: normBookingStatus(it.booking_status),
+        booking_info: (it.booking_info || "").trim() || null,
         is_added: false,
         is_ai: true, // 이 batch는 AI 일정 생성에서만 호출된다
         sort_order: maxByDay[it.day_index]
@@ -840,7 +870,7 @@ app.post("/api/trips/:code/items", async (req, res) => {
 
     const {
       day_index, day_date, category, place_name, address,
-      lat, lng, start_time, duration_minutes, notes, is_added, is_ai
+      lat, lng, start_time, duration_minutes, notes, is_added, is_ai, booking_status, booking_info
     } = req.body;
     if (day_index == null || !day_date || !place_name) {
       return res.status(400).json({ error: "day_index, day_date, place_name은 필수입니다." });
@@ -864,6 +894,7 @@ app.post("/api/trips/:code/items", async (req, res) => {
         trip_id: trip.id, day_index, day_date,
         category: category || "tour", place_name, address,
         lat, lng, start_time, duration_minutes, notes,
+        booking_status: normBookingStatus(booking_status), booking_info: (booking_info || "").trim() || null,
         is_added: !!is_added, is_ai: !!is_ai, sort_order: nextOrder
       })
       .select()
@@ -1036,6 +1067,10 @@ app.put("/api/trips/:code/items/:itemId", async (req, res) => {
     ];
     const patch = {};
     for (const f of fields) if (req.body[f] !== undefined) patch[f] = req.body[f];
+    if (req.body.booking_status !== undefined) patch.booking_status = normBookingStatus(req.body.booking_status);
+    if (req.body.booking_info !== undefined) patch.booking_info = (req.body.booking_info || "").trim() || null;
+    // 장소(이름/좌표)가 바뀌면 저장해둔 영업시간은 다른 장소 것이 되므로 비운다(화면이 다시 불러온다).
+    if (patch.place_name !== undefined || patch.lat !== undefined || patch.lng !== undefined) patch.hours = null;
 
     const { data, error } = await supabase
       .from("itinerary_items")
@@ -1060,7 +1095,7 @@ app.patch("/api/trips/:code/items/:itemId/status", async (req, res) => {
     const trip = await findTripByCode(req.params.code);
     if (!trip) return res.status(404).json({ error: "해당 코드의 여행을 찾을 수 없습니다." });
 
-    const { client_id, status } = req.body;
+    const { client_id, status, checked_in_at } = req.body;
     if (!client_id || !["planned", "visited", "skipped"].includes(status)) {
       return res.status(400).json({ error: "client_id와 status(planned/visited/skipped)는 필수입니다." });
     }
@@ -1082,7 +1117,7 @@ app.patch("/api/trips/:code/items/:itemId/status", async (req, res) => {
       const { error: checkinErr } = await supabase
         .from("checkins")
         .upsert(
-          { item_id: item.id, participant_id: participant.id },
+          { item_id: item.id, participant_id: participant.id, ...(validPastTime(checked_in_at) ? { checked_in_at } : {}) },
           { onConflict: "item_id,participant_id", ignoreDuplicates: true }
         );
       if (checkinErr) throw checkinErr;
@@ -1255,6 +1290,57 @@ app.delete("/api/trips/:code/expenses/:id", async (req, res) => {
     res.status(204).send();
   } catch (err) {
     console.error("[DELETE /api/trips/:code/expenses/:id] 오류:", err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+function normBookingStatus(v) {
+  return v === "needed" || v === "booked" ? v : null;
+}
+// 오프라인 체크인 큐가 보낸 시각: 지금보다 미래가 아니고 7일 이내일 때만 믿는다.
+function validPastTime(v) {
+  if (!v) return false;
+  const t = Date.parse(v);
+  return Number.isFinite(t) && t <= Date.now() + 60000 && Date.now() - t < 7 * 86400000;
+}
+
+// 구글 영업시간 캐시 저장(프론트가 Places에서 받아 보냄). 장소별로 한 번만 부르도록 서버에 둔다.
+app.put("/api/trips/:code/items/:itemId/hours", async (req, res) => {
+  try {
+    const trip = await findTripByCode(req.params.code);
+    if (!trip) return res.status(404).json({ error: "해당 코드의 여행을 찾을 수 없습니다." });
+    const h = req.body.hours;
+    if (!h || typeof h !== "object" || JSON.stringify(h).length > 4000) {
+      return res.status(400).json({ error: "hours 형식이 올바르지 않습니다." });
+    }
+    const { error } = await supabase
+      .from("itinerary_items")
+      .update({ hours: { ...h, at: new Date().toISOString() } })
+      .eq("id", req.params.itemId)
+      .eq("trip_id", trip.id);
+    if (error) throw error;
+    res.status(204).send();
+  } catch (err) {
+    console.error("[PUT /api/trips/:code/items/:itemId/hours] 오류:", err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 일차별 이름. 여행 설정 PUT은 항공편/숙소 항목을 통째로 다시 만들어 무거우니 따로 둔다.
+app.put("/api/trips/:code/day-labels", async (req, res) => {
+  try {
+    const trip = await findTripByCode(req.params.code);
+    if (!trip) return res.status(404).json({ error: "해당 코드의 여행을 찾을 수 없습니다." });
+    const labels = {};
+    for (const [k, v] of Object.entries(req.body.day_labels || {})) {
+      const name = String(v || "").trim().slice(0, 20);
+      if (/^\d{1,3}$/.test(k) && name) labels[k] = name;
+    }
+    const { error } = await supabase.from("trips").update({ day_labels: labels }).eq("id", trip.id);
+    if (error) throw error;
+    res.json({ day_labels: labels });
+  } catch (err) {
+    console.error("[PUT /api/trips/:code/day-labels] 오류:", err.message);
     res.status(500).json({ error: err.message });
   }
 });

@@ -242,6 +242,90 @@ function fetchOpeningHours(name, lat, lng, date, time) {
   });
 }
 
+// 일정 카드의 휴무 경고용 영업시간. fetchOpeningHours와 같은 Places 호출이지만 판정에 필요한 요일별
+// periods만 작게 줄여 서버에 캐시한다: { p: [[openDay,"HHMM",closeDay|null,"HHMM"|null], ...], st }.
+// 반환 null = 장소를 못 찾음(다시 부르지 않게 호출 측에서 빈 값으로 저장).
+function fetchPlaceHours(name, lat, lng) {
+  return new Promise((resolve) => {
+    const svc = getPlacesService();
+    const req = { query: name, fields: ["place_id"] };
+    if (lat != null && lng != null) req.locationBias = { center: { lat, lng }, radius: 500 };
+    svc.findPlaceFromQuery(req, (res, st) => {
+      if (st !== google.maps.places.PlacesServiceStatus.OK || !res || !res[0]) return resolve(null);
+      svc.getDetails({ placeId: res[0].place_id, fields: ["opening_hours", "business_status"] }, (p, st2) => {
+        if (st2 !== google.maps.places.PlacesServiceStatus.OK || !p) return resolve(null);
+        const periods = (p.opening_hours && p.opening_hours.periods) || [];
+        resolve({
+          p: periods.map((x) => [x.open.day, x.open.time, x.close ? x.close.day : null, x.close ? x.close.time : null]),
+          st: p.business_status || ""
+        });
+      });
+    });
+  });
+}
+
+// 저장된 영업시간으로 그 날짜(YYYY-MM-DD, 장소 현지)·시각(HH:MM)에 열려 있는지 판정.
+// "perm"(폐업) | "temp"(임시휴업) | "day"(그 요일 휴무) | "time"(그 시각엔 영업 안 함) | null(문제없음/모름)
+function hoursVerdict(hours, date, time) {
+  if (!hours) return null;
+  if (hours.st === "CLOSED_PERMANENTLY") return "perm";
+  if (hours.st === "CLOSED_TEMPORARILY") return "temp";
+  const ps = hours.p || [];
+  if (!ps.length) return null; // 영업시간 미등록 → 판단하지 않는다
+  if (ps.length === 1 && ps[0][2] == null) return null; // 24시간 영업
+  const wd = new Date(date + "T00:00:00").getDay(); // 0=일 (구글 periods와 같은 기준)
+  const prev = (wd + 6) % 7;
+  // 그 요일에 열리는 구간 + 전날 밤에 열려 자정을 넘겨 이어지는 구간
+  const today = ps.filter((x) => x[0] === wd);
+  const spill = ps.filter((x) => x[0] === prev && x[2] === wd);
+  if (!today.length && !spill.length) return "day";
+  if (!time) return null;
+  const t = time.slice(0, 5).replace(":", "");
+  const inToday = today.some((x) => x[1] <= t && (x[2] !== wd || t < x[3]));
+  const inSpill = spill.some((x) => t < x[3]);
+  return inToday || inSpill ? null : "time";
+}
+
+// 일몰 시각(NOAA 근사식, ±2분). 위경도와 날짜로 UTC 분을 구하고 현지 UTC 오프셋(분)을 더해 "HH:MM".
+// 극지방처럼 해가 지지 않는 날은 null.
+function sunsetTime(date, lat, lng, offsetMin) {
+  const d = new Date(date + "T12:00:00Z");
+  const start = Date.UTC(d.getUTCFullYear(), 0, 1);
+  const n = Math.floor((d - start) / 86400000) + 1;
+  const g = (2 * Math.PI / 365) * (n - 1);
+  const eqt = 229.18 * (0.000075 + 0.001868 * Math.cos(g) - 0.032077 * Math.sin(g) - 0.014615 * Math.cos(2 * g) - 0.040849 * Math.sin(2 * g));
+  const decl = 0.006918 - 0.399912 * Math.cos(g) + 0.070257 * Math.sin(g) - 0.006758 * Math.cos(2 * g)
+    + 0.000907 * Math.sin(2 * g) - 0.002697 * Math.cos(3 * g) + 0.00148 * Math.sin(3 * g);
+  const rad = Math.PI / 180, la = lat * rad;
+  const cosH = Math.cos(90.833 * rad) / (Math.cos(la) * Math.cos(decl)) - Math.tan(la) * Math.tan(decl);
+  if (cosH < -1 || cosH > 1) return null;
+  const ha = Math.acos(cosH) / rad;
+  const m = Math.round(720 - 4 * (lng - ha) - eqt + offsetMin);
+  const mm = ((m % 1440) + 1440) % 1440;
+  return `${String(Math.floor(mm / 60)).padStart(2, "0")}:${String(mm % 60).padStart(2, "0")}`;
+}
+
+// 좌표의 현지 UTC 오프셋(분). Open-Meteo timezone=auto 응답의 utc_offset_seconds를 30일 캐시.
+// 한국 안은 요청 없이 +540. 실패하면 null(일몰 표시 생략).
+async function fetchUtcOffsetMin(lat, lng) {
+  if (lat >= 33 && lat <= 39 && lng >= 124 && lng <= 132) return 540;
+  const key = `tf_tz_${lat.toFixed(1)}_${lng.toFixed(1)}`;
+  try {
+    const c = JSON.parse(localStorage.getItem(key) || "null");
+    if (c && Date.now() - c.t < 30 * 86400000) return c.v;
+  } catch (_) {}
+  try {
+    const r = await fetch(`https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lng}&daily=sunset&timezone=auto&forecast_days=1`);
+    const j = await r.json();
+    if (typeof j.utc_offset_seconds !== "number") return null;
+    const v = Math.round(j.utc_offset_seconds / 60);
+    try { localStorage.setItem(key, JSON.stringify({ t: Date.now(), v })); } catch (_) {}
+    return v;
+  } catch (_) {
+    return null;
+  }
+}
+
 // 구글 지도 앱(폰에 있으면 앱, 없으면 웹)에서 이 장소까지 길찾기를 연다. 앱 안 경로는 보여주기용이라
 // 해외에서 실제로 걸어가거나 버스를 탈 땐 구글 지도 내비가 필요하다. 출발 지점은 비워 둬 '현재 위치'가 된다.
 // from(직전 일정)이 있으면 거리로 이동수단을 고른다: 1.5km 미만 도보, 그 이상 대중교통.

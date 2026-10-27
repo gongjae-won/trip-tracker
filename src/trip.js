@@ -21,6 +21,7 @@ const A = {
   weatherByDate: null, // { 'YYYY-MM-DD': {code,tmax,tmin} }
   weatherExpanded: false, // 일별 날씨 박스 클릭 시 시간별 펼침 여부
   hourlyCache: {}, // { 'date_lat_lng': [{time,temp,code,pop}] }
+  sunByDate: {}, // { 'YYYY-MM-DD': 'HH:MM' } 그날 저녁에 머무는 곳 기준 일몰(현지 시각)
   mapGen: 0 // 지도 렌더 세대. 늦게 도착한 Directions 응답을 버리는 데 쓴다(아래 drawRoute 참고)
 };
 
@@ -148,6 +149,11 @@ function enterApp() {
   el("inviteBtn").addEventListener("click", openInviteSheet);
   el("settingsBtn").addEventListener("click", openSettingsSheet);
   showScreen("edit");
+  computeSunsets();
+  if (!READ_ONLY) {
+    window.addEventListener("online", syncQueueNow);
+    syncQueueNow();
+  }
   loadGoogleMaps().then(() => { renderCurrentScreen(); loadWeather(); }).catch((err) => {
     console.error(err);
     renderCurrentScreen();
@@ -321,6 +327,7 @@ async function renderHourlyPanel() {
 
 async function refreshState() {
   A.tripState = await apiFetch(STATE_PATH);
+  applyQueue(A.tripState);
   _lastSig = stateSignature(A.tripState);
   resetPollBackoff(); // 방금 내가 편집했으니 한동안 자주 확인해 동행자 반응을 빨리 반영
 }
@@ -345,7 +352,7 @@ function stateSignature(s) {
     return JSON.stringify({
       t: s.trip,
       p: (s.participants || []).map((x) => [x.id, x.name, x.color]),
-      i: (s.items || []).map((x) => [x.id, x.day_index, x.sort_order, x.place_name, x.category, x.start_time, x.duration_minutes, x.notes, x.status, x.rating, (x.checkins || []).length]),
+      i: (s.items || []).map((x) => [x.id, x.day_index, x.sort_order, x.place_name, x.category, x.start_time, x.duration_minutes, x.notes, x.status, x.rating, (x.checkins || []).length, x.booking_status, x.booking_info, x.hours ? x.hours.at : null]),
       e: (s.expenses || []).map((x) => [x.id, x.title, x.amount, x.category, x.spent_on]),
       c: (s.candidates || []).map((x) => [x.id, x.place_name, x.category, x.notes, x.lat, x.lng]),
       k: (s.checklist || []).map((x) => [x.id, x.section, x.title, x.note, x.done, x.done_by])
@@ -377,7 +384,9 @@ async function pollOnce() {
   if (el("sheetRoot").innerHTML.trim() !== "") return;      // 시트(폼)가 열려 있으면 건드리지 않음
   if (document.querySelector(".item-card.dragging")) return; // 드래그 중이면 건드리지 않음
   try {
+    if (loadQueue().length) await flushQueue();
     const fresh = await apiFetch(STATE_PATH);
+    applyQueue(fresh);
     const sig = stateSignature(fresh);
     if (sig !== _lastSig) {
       _lastSig = sig;
@@ -397,7 +406,8 @@ function renderHeader() {
   const t = A.tripState.trip;
   const range = fmtRange(t.start_date, t.end_date);
   el("tripTitle").textContent = t.name;
-  el("tripSub").textContent = `${range.label} · 함께 편집 중`;
+  const pending = READ_ONLY ? 0 : loadQueue().length;
+  el("tripSub").textContent = `${range.label} · ${pending ? `⏳ 전송 대기 ${pending}건` : "함께 편집 중"}`;
   const stack = el("memberStack");
   stack.innerHTML = A.tripState.participants
     .map((p) => `<span class="avatar" style="background:${p.color}">${initials(p.name)}</span>`)
@@ -722,7 +732,11 @@ function renderEditScreen() {
 
   const dc = dayColor(A.activeDay);
   const wEdit = A.weatherByDate && A.weatherByDate[dayDate(A.activeDay)];
+  const sunEdit = A.sunByDate[dayDate(A.activeDay)];
+  const lblEdit = dayLabel(A.activeDay);
   el("editMapLabel").innerHTML = `Day ${A.activeDay} · ${fmtDate(dayDate(A.activeDay))}` +
+    (lblEdit ? ` · ${escapeHtml(lblEdit)}` : "") +
+    (sunEdit ? ` · 🌇 ${sunEdit}` : "") +
     (wEdit ? ` · <span class="wx-toggle" id="wxToggle" role="button" tabindex="0">${weatherLabel(wEdit)}<span class="wx-caret">${A.weatherExpanded ? "▲" : "▼"}</span></span>` : "");
   el("editMapLabel").style.color = dc.base;
   if (wEdit) {
@@ -739,6 +753,7 @@ function renderEditScreen() {
     list.innerHTML = '<div class="empty-state">아직 등록된 장소가 없어요.<br>아래 버튼으로 장소를 추가해보세요.</div>';
   } else {
     items.forEach((item, idx) => list.appendChild(renderItemCard(item, idx + 1)));
+    ensureHoursForDay(A.activeDay);
   }
 
   clearMapOverlays();
@@ -758,8 +773,11 @@ function renderDayTabs(container, activeDay, onPick) {
     const btn = document.createElement("button");
     btn.className = "chip day-tab" + (d === activeDay ? " active" : "");
     btn.style.background = d === activeDay ? dc.base : "#fff";
-    btn.innerHTML = `<span class="dot" style="background:${d === activeDay ? "#fff" : dc.base}"></span>Day ${d}`;
-    btn.addEventListener("click", () => onPick(d));
+    const label = dayLabel(d);
+    const md = dayDate(d).slice(5).split("-").map(Number).join("/");
+    btn.innerHTML = `<span class="dot" style="background:${d === activeDay ? "#fff" : dc.base}"></span>Day ${d} · ${md}${label ? ` <b class="day-tab-label">${escapeHtml(label)}</b>` : ""}`;
+    if (d === activeDay && !READ_ONLY) btn.title = "한 번 더 누르면 이 날의 이름(도시 등)을 정할 수 있어요";
+    btn.addEventListener("click", () => (d === activeDay && !READ_ONLY ? openDayLabelSheet(d) : onPick(d)));
     container.appendChild(btn);
   }
 }
@@ -795,8 +813,11 @@ function renderItemCard(item, orderNum) {
         ${itemBadge(item)}
         ${item.status === "visited" ? '<span class="badge" style="background:' + dc.tint + ';color:' + dc.base + '">방문 완료 ✓</span>' : ""}
         ${item.lat == null && !autoManaged ? '<span class="badge badge-nopin" title="⋯ → 수정하기에서 검색 목록으로 골라주세요">📍 위치 없음</span>' : ""}
+        ${bookingBadgeHtml(item)}
+        ${hoursBadgeHtml(item)}
       </div>
       <div class="meta">${metaParts.join(" · ") || "시간 미정"}</div>
+      ${bookingInfoHtml(item)}
       ${memoHtml}
     </div>
     <div class="num" style="border-color:${dc.base};color:${dc.base}">${orderNum}</div>
@@ -989,7 +1010,7 @@ function renderTodayScreen() {
   const weekday = ["일", "월", "화", "수", "목", "금", "토"][new Date().getDay()];
   const now = new Date();
   const wToday = A.weatherByDate && A.weatherByDate[dayDate(dayIndex)];
-  el("todaySub").textContent = `${dayDate(dayIndex).slice(5).replace("-", ".")} (${weekday}) · 지금 ${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}${wToday ? " · " + weatherLabel(wToday) : ""}`;
+  el("todaySub").textContent = `${dayDate(dayIndex).slice(5).replace("-", ".")} (${weekday}) · 지금 ${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}${wToday ? " · " + weatherLabel(wToday) : ""}${A.sunByDate[dayDate(dayIndex)] ? " · 🌇 " + A.sunByDate[dayDate(dayIndex)] : ""}`;
   el("todayFill").style.width = total ? `${Math.round((done / total) * 100)}%` : "0%";
   el("todayFill").style.background = dc.base;
   el("todayCount").textContent = `${done}/${total} 방문`;
@@ -1057,6 +1078,7 @@ function renderTimelineCard(item, dc, isNext) {
             ${item.is_added ? '<span class="badge badge-added">즉흥</span>' : ""}
           </div>
           <div class="meta">${[fmtTime(item.start_time), fmtDuration(item.duration_minutes), cat.label].filter(Boolean).join(" · ") || "시간 미정"}</div>
+          ${bookingInfoHtml(item)}
           ${item.notes && item.notes.trim() ? `<div class="item-memo">📝 ${escapeHtml(item.notes.trim())}</div>` : ""}
         </div>
         <div style="display:flex;flex-direction:column;align-items:flex-end;gap:4px">${stChipHtml}<span style="display:flex">${byAvatars}</span></div>
@@ -1080,16 +1102,181 @@ function renderTimelineCard(item, dc, isNext) {
 }
 
 async function setStatus(itemId, status) {
+  // 같은 항목에 대기 중인 오프라인 기록이 있으면 이번 조작이 최신이므로 지운다.
+  saveQueue(loadQueue().filter((o) => o.itemId !== itemId));
   try {
     await apiFetch(`/api/trips/${TRIP_CODE}/items/${itemId}/status`, {
       method: "PATCH",
       body: JSON.stringify({ client_id: getClientId(), status })
     });
     await refreshState();
-    renderCurrentScreen();
   } catch (err) {
-    alert(err.message);
+    // fetch 자체가 실패(TypeError) = 네트워크 없음. 서버가 거절한 오류(4xx/5xx)는 그대로 알린다.
+    if (!(err instanceof TypeError)) { showToast(err.message); return; }
+    saveQueue([...loadQueue(), { itemId, status, at: new Date().toISOString() }]);
+    applyQueue(A.tripState);
+    showToast("📴 오프라인이라 폰에 저장해뒀어요. 연결되면 자동으로 보낼게요");
   }
+  renderHeader();
+  renderCurrentScreen();
+}
+
+// ---------------- 오프라인 체크인 큐 ----------------
+// 알함브라·협곡·동굴처럼 신호가 약한 곳에서 체크인/건너뛰기를 누르면 localStorage에 쌓아 두고,
+// 온라인 복귀·폴링 때 순서대로 보낸다. 보내기 전까지는 서버 상태 위에 다시 얹어(applyQueue) 화면에 유지.
+const QUEUE_KEY = `tf_queue_${TRIP_CODE}`;
+function loadQueue() {
+  try { return JSON.parse(localStorage.getItem(QUEUE_KEY) || "[]"); } catch (_) { return []; }
+}
+function saveQueue(q) {
+  try { localStorage.setItem(QUEUE_KEY, JSON.stringify(q)); } catch (_) {}
+}
+function applyQueue(state) {
+  const q = READ_ONLY ? [] : loadQueue();
+  if (!q.length || !state) return;
+  const me = state.participants.find((p) => p.client_id === getClientId());
+  for (const op of q) {
+    const item = state.items.find((i) => i.id === op.itemId);
+    if (!item) continue;
+    item.status = op.status;
+    if (op.status !== "visited") item.checkins = [];
+    else if (me && !item.checkins.some((c) => c.participantId === me.id)) {
+      item.checkins = [...item.checkins, { participantId: me.id, name: me.name, color: me.color, checkedInAt: op.at }];
+    }
+  }
+}
+let _flushing = false;
+// 큐를 앞에서부터 보낸다. 네트워크 실패면 멈추고(다음 기회에 재시도), 서버 거절(삭제된 항목 등)은 버린다.
+async function flushQueue() {
+  if (_flushing || READ_ONLY) return false;
+  _flushing = true;
+  let sent = false;
+  try {
+    let q = loadQueue();
+    while (q.length) {
+      const op = q[0];
+      try {
+        await apiFetch(`/api/trips/${TRIP_CODE}/items/${op.itemId}/status`, {
+          method: "PATCH",
+          body: JSON.stringify({ client_id: getClientId(), status: op.status, checked_in_at: op.at })
+        });
+        sent = true;
+      } catch (err) {
+        if (err instanceof TypeError) break;
+      }
+      q = loadQueue().filter((o) => o !== op && !(o.itemId === op.itemId && o.at === op.at));
+      saveQueue(q);
+    }
+  } finally {
+    _flushing = false;
+  }
+  return sent;
+}
+async function syncQueueNow() {
+  if (!loadQueue().length) return;
+  const sent = await flushQueue();
+  if (!sent) return;
+  try { await refreshState(); } catch (_) {}
+  showToast("✅ 오프라인 체크인을 보냈어요");
+  renderHeader();
+  renderCurrentScreen();
+}
+
+// ---------------- 예약 정보 ----------------
+function bookingBadgeHtml(item) {
+  if (item.booking_status === "booked") return '<span class="badge badge-booked">✅ 예약됨</span>';
+  if (item.booking_status === "needed") return '<span class="badge badge-needbook">⏳ 예약 필요</span>';
+  return "";
+}
+// 예약번호·입장시간 같은 메모. 확인 메일/티켓 링크는 눌러서 열 수 있게 한다.
+function bookingInfoHtml(item) {
+  const info = (item.booking_info || "").trim();
+  if (!info) return "";
+  const html = escapeHtml(info).replace(/https?:\/\/[^\s<]+/g, (u) => `<a href="${u}" target="_blank" rel="noopener">링크 열기</a>`);
+  return `<div class="item-book">🎫 ${html}</div>`;
+}
+
+// ---------------- 영업시간 경고 ----------------
+const HOURS_TTL_MS = 14 * 86400000;
+const HOURS_LABELS = { perm: "⚠️ 폐업", temp: "⚠️ 임시휴업", day: "⚠️ 이 날 휴무", time: "⚠️ 영업시간 외" };
+function hoursBadgeHtml(item) {
+  if (item.category === "move" || item.category === "stay" || item.category === "transit") return "";
+  const v = hoursVerdict(item.hours, item.day_date || dayDate(item.day_index), fmtTime(item.start_time));
+  return v ? `<span class="badge badge-nopin" title="구글 영업시간 기준 · ⋯ → 영업시간 확인에서 자세히">${HOURS_LABELS[v]}</span>` : "";
+}
+const _hoursPending = new Set();
+// 보고 있는 날의 장소들 영업시간을 아직 없거나 오래된 것만 하나씩 불러와 서버에 캐시한다.
+async function ensureHoursForDay(day) {
+  if (READ_ONLY || !mapsReady()) return;
+  const todo = itemsForDay(day).filter((i) =>
+    !["move", "stay", "transit"].includes(i.category) && i.lat != null && !_hoursPending.has(i.id) &&
+    (!i.hours || !(Date.now() - Date.parse(i.hours.at) < HOURS_TTL_MS)));
+  for (const it of todo) {
+    _hoursPending.add(it.id);
+    let h = null;
+    try { h = await fetchPlaceHours(it.place_name + (it.address ? " " + it.address : ""), it.lat, it.lng); } catch (_) {}
+    h = h || { p: [], st: "" }; // 못 찾은 곳도 저장해서 매번 다시 부르지 않는다
+    try {
+      await apiFetch(`/api/trips/${TRIP_CODE}/items/${it.id}/hours`, { method: "PUT", body: JSON.stringify({ hours: h }) });
+    } catch (_) { continue; }
+    const live = A.tripState.items.find((x) => x.id === it.id);
+    if (live) live.hours = { ...h, at: new Date().toISOString() };
+    _lastSig = stateSignature(A.tripState);
+    const card = document.getElementById("card-" + it.id);
+    if (live && card && A.screen === "edit" && A.activeDay === day) {
+      card.replaceWith(renderItemCard(live, +card.querySelector(".num").textContent || 1));
+    }
+  }
+}
+
+// ---------------- 일몰 ----------------
+// 그날 저녁에 있을 곳(좌표 있는 마지막 항목 — 보통 숙소나 저녁 장소) 기준. 출국일 아침 공항(인천)이
+// 아니라 도착지 기준이 되도록 '마지막' 항목을 쓴다. 계산은 로컬 근사식, 현지 시간대만 한 번 조회.
+async function computeSunsets() {
+  const out = {};
+  for (let d = 1; d <= daysCount(); d++) {
+    const withCoord = itemsForDay(d).filter((i) => i.lat != null && i.lng != null);
+    const last = withCoord[withCoord.length - 1];
+    if (!last) continue;
+    const off = await fetchUtcOffsetMin(last.lat, last.lng);
+    if (off == null) continue;
+    const t = sunsetTime(dayDate(d), last.lat, last.lng, off);
+    if (t) out[dayDate(d)] = t;
+  }
+  A.sunByDate = out;
+  if (A.screen === "edit" || A.screen === "today") renderCurrentScreen();
+}
+
+// ---------------- 일차 이름 ----------------
+function dayLabel(d) {
+  const labels = (A.tripState && A.tripState.trip.day_labels) || {};
+  return labels[String(d)] || "";
+}
+function openDayLabelSheet(d) {
+  const sheet = openSheet(`
+    <div class="sheet-grab"></div>
+    <div class="sheet-title">Day ${d} 이름</div>
+    <div class="sheet-desc">${fmtDate(dayDate(d))} · Day 탭에 날짜와 함께 보여요 (예: 세비야, 네르하·프리힐리아나)</div>
+    <div style="display:flex;flex-direction:column;gap:12px;margin-top:14px">
+      <input class="field-input" id="dayLabelInput" maxlength="20" placeholder="도시나 테마" value="${escapeHtml(dayLabel(d))}">
+      <div class="error-banner" id="dayLabelError" style="display:none"></div>
+      <button class="btn btn-primary" id="dayLabelSave">저장하기</button>
+    </div>
+  `);
+  setTimeout(() => el("dayLabelInput")?.focus(), 50);
+  sheet.querySelector("#dayLabelSave").addEventListener("click", async () => {
+    const labels = { ...(A.tripState.trip.day_labels || {}) };
+    const v = el("dayLabelInput").value.trim();
+    if (v) labels[d] = v; else delete labels[d];
+    try {
+      await apiFetch(`/api/trips/${TRIP_CODE}/day-labels`, { method: "PUT", body: JSON.stringify({ day_labels: labels }) });
+      await refreshState();
+      closeSheet();
+      renderCurrentScreen();
+    } catch (err) {
+      const e = el("dayLabelError"); e.style.display = ""; e.textContent = err.message;
+    }
+  });
 }
 
 // ---------------- 시트 (초대 / 장소 추가) ----------------
@@ -1878,6 +2065,20 @@ function openPlaceFormSheet({ mode, dayIndex, item, added = false }) {
         <div class="field-label">메모 <span style="color:var(--text-disabled);font-weight:500">(선택)</span></div>
         <textarea class="field-input" id="placeNotesInput" rows="2" style="resize:vertical">${isEdit ? escapeHtml(item.notes || "") : ""}</textarea>
       </div>
+      <div style="display:flex;gap:10px">
+        <div style="flex:1">
+          <div class="field-label">예약</div>
+          <select class="field-input" id="placeBookSelect">
+            <option value="">필요 없음</option>
+            <option value="needed" ${isEdit && item.booking_status === "needed" ? "selected" : ""}>⏳ 예약 필요</option>
+            <option value="booked" ${isEdit && item.booking_status === "booked" ? "selected" : ""}>✅ 예약 완료</option>
+          </select>
+        </div>
+        <div style="flex:2">
+          <div class="field-label">예약 정보 <span style="color:var(--text-disabled);font-weight:500">(선택)</span></div>
+          <input class="field-input" id="placeBookInfo" placeholder="예약번호 · 입장 08:30 · 링크" value="${isEdit ? escapeHtml(item.booking_info || "") : ""}">
+        </div>
+      </div>
       <div id="placeSheetError" class="error-banner" style="display:none;margin:0"></div>
       <button class="btn btn-primary" id="placeSheetSubmit">${submitLabel}</button>
     </div>
@@ -1945,7 +2146,9 @@ function openPlaceFormSheet({ mode, dayIndex, item, added = false }) {
       lng: picked.lng,
       start_time: el("placeTimeInput").value || null,
       duration_minutes: el("placeDurInput").value ? +el("placeDurInput").value : null,
-      notes: el("placeNotesInput").value.trim()
+      notes: el("placeNotesInput").value.trim(),
+      booking_status: el("placeBookSelect").value || null,
+      booking_info: el("placeBookInfo").value.trim()
     };
     try {
       if (isEdit) {
@@ -2005,8 +2208,28 @@ function renderPrepScreen() {
       <div class="budget-bar-caption">${pct === 100 ? "모두 준비됐어요! 즐거운 여행 되세요 🎉" : `${pct}% 준비됨 · 동행자와 함께 체크돼요`}</div>` : ""}
     </div>`;
 
+  // 일정 카드에 '예약 필요/예약 완료'를 표시한 장소들을 모아 보여준다(누르면 그날 일정으로 이동).
+  const bookItems = A.tripState.items.filter((i) => i.booking_status).sort((a, b) => a.day_index - b.day_index || a.sort_order - b.sort_order);
+  const needBook = bookItems.filter((i) => i.booking_status === "needed");
+  const bookCard = bookItems.length ? `
+    <div class="budget-section">
+      <div class="check-sec-head">
+        <span class="check-sec-title">🎫 예약 현황</span>
+        <span class="check-sec-due">일정 카드에서 예약 상태를 바꿀 수 있어요${needBook.length ? "" : '<span class="check-tag ok">완료</span>'}</span>
+        <span class="check-sec-count">${bookItems.length - needBook.length}/${bookItems.length}</span>
+      </div>
+      <div class="check-list">
+        ${needBook.map((i) => `
+          <div class="check-row book-row" data-day="${i.day_index}">
+            <span class="badge badge-needbook" style="flex-shrink:0">⏳</span>
+            <div class="check-body"><div class="check-title">${escapeHtml(i.place_name)}</div>
+              <div class="check-note">Day ${i.day_index} · ${fmtDate(i.day_date || dayDate(i.day_index))}${i.start_time ? " " + fmtTime(i.start_time) : ""}</div></div>
+          </div>`).join("") || '<div class="check-note" style="padding:4px 2px">모든 예약을 마쳤어요 🎉</div>'}
+      </div>
+    </div>` : "";
+
   if (!list.length) {
-    el("prepInner").innerHTML = `${summary}
+    el("prepInner").innerHTML = `${summary}${bookCard}
       <div class="budget-card" style="text-align:center">
         <div style="font-size:30px">🧳</div>
         <div style="font-weight:800;margin-top:6px">아직 준비물 목록이 없어요</div>
@@ -2050,8 +2273,11 @@ function renderPrepScreen() {
           </div>
         </div>`;
     }).join("");
-    el("prepInner").innerHTML = summary + sections;
+    el("prepInner").innerHTML = summary + bookCard + sections;
   }
+  el("prepInner").querySelectorAll(".book-row").forEach((row) => {
+    row.addEventListener("click", () => { A.activeDay = +row.dataset.day; showScreen("edit"); });
+  });
 
   const seedBtn = el("checkSeedBtn");
   if (seedBtn) seedBtn.addEventListener("click", async () => {
@@ -2067,7 +2293,7 @@ function renderPrepScreen() {
   el("prepInner").querySelectorAll(".check-add").forEach((btn) => {
     btn.addEventListener("click", () => openChecklistSheet({ mode: "add", section: btn.dataset.section }));
   });
-  el("prepInner").querySelectorAll(".check-row").forEach((row) => {
+  el("prepInner").querySelectorAll(".check-row:not(.book-row)").forEach((row) => {
     const item = list.find((c) => c.id === row.dataset.id);
     row.querySelector(".check-box").addEventListener("click", () => toggleChecklistItem(item));
     row.querySelector(".check-body").addEventListener("click", () => openChecklistSheet({ mode: "edit", item }));

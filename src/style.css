@@ -197,7 +197,7 @@ a:hover { color: #2F5FB8; text-decoration: underline; }
 .ro #addExpenseBtn, .ro #editBudgetBtn, .ro #retroNoteSave, .ro #masterLoginBtn { display: none !important; }
 .ro .retro-stars, .ro .expense-row, .ro .member-del { pointer-events: none; }
 .ro .check-add, .ro #checkSeedBtn { display: none !important; }
-.ro .check-row { pointer-events: none; }
+.ro .check-row:not(.book-row) { pointer-events: none; }
 /* 일별 날씨 토글 + 시간별 스트립 (지도 박스 안쪽, 벗어나지 않음) */
 .wx-toggle { cursor: pointer; white-space: nowrap; user-select: none; }
 .wx-caret { font-size: 8px; margin-left: 3px; vertical-align: middle; opacity: .65; }
@@ -361,6 +361,11 @@ a:hover { color: #2F5FB8; text-decoration: underline; }
 .timeline-actions .skip-btn { flex: 0 0 auto; border: 1px solid var(--border); background: #fff; color: #8B8578; font-weight: 700; padding: 9px 14px; }
 /* 좌표를 못 찾은 일정(지도에 핀 없음) */
 .badge-nopin { background: var(--diff-del-bg); color: var(--diff-del-badge-fg); }
+.badge-booked { background: var(--diff-add-badge-bg); color: var(--diff-add-badge-fg); }
+.badge-needbook { background: var(--day-5-tint); color: #9A6E17; }
+.item-book { font-size: 11px; color: var(--text-secondary); margin-top: 3px; line-height: 1.35; word-break: break-word; }
+.item-book a { color: var(--day-1); font-weight: 700; }
+.day-tab-label { font-weight: 800; }
 /* 구글 지도 길찾기 링크 */
 .timeline-actions .nav-btn { flex: 0 0 auto; display: flex; align-items: center; border: 1px solid var(--border); background: #fff; color: var(--text-secondary); font-size: 12px; font-weight: 800; padding: 9px 12px; border-radius: 11px; text-decoration: none; }
 .nav-chip { margin-left: auto; font-size: 11px; font-weight: 800; color: var(--badge-ai-fg); background: var(--badge-ai-bg); padding: 4px 9px; border-radius: 999px; text-decoration: none; white-space: nowrap; }
