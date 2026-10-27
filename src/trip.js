@@ -82,6 +82,8 @@ async function boot() {
   try {
     A.tripState = await apiFetch(STATE_PATH);
   } catch (err) {
+    // 여행이 지워졌거나 코드가 틀린 경우 '직전 여행'으로 자동 이동하지 않게 지운다(오프라인 실패는 유지).
+    if (!(err instanceof TypeError)) { try { localStorage.removeItem(LAST_TRIP_KEY); } catch (_) {} }
     el("loadingState").style.display = "none";
     el("errorState").style.display = "";
     el("errorState").textContent = err.message;
@@ -129,7 +131,10 @@ function showJoinGate() {
   });
 }
 
+// 홈 화면 앱은 항상 index.html로 시작한다. 마지막으로 연 여행을 기억해 두면 index가 바로 이 화면으로 보낸다.
+const LAST_TRIP_KEY = "tf_last_trip";
 function enterApp() {
+  if (!READ_ONLY) { try { localStorage.setItem(LAST_TRIP_KEY, TRIP_CODE); } catch (_) {} }
   el("loadingState").style.display = "none";
   el("appBody").style.display = "flex";
   if (READ_ONLY) {
@@ -180,7 +185,8 @@ async function loadWeather() {
     const groups = {}; // "lat,lng" -> { lat, lng, dates:[] }
     for (let d = 1; d <= days; d++) {
       const date = dayDate(d);
-      const dayItem = A.tripState.items.find((i) => i.day_index === d && i.lat != null && i.lng != null);
+      // 출국일의 출발 공항(인천)처럼 그날 동선과 멀리 떨어진 항공편은 빼야 도착지 날씨가 나온다.
+      const dayItem = withoutFarFlights(itemsForDay(d)).find((i) => i.lat != null && i.lng != null);
       const coord = dayItem ? { lat: dayItem.lat, lng: dayItem.lng } : fallback;
       const key = `${coord.lat.toFixed(2)},${coord.lng.toFixed(2)}`;
       (groups[key] = groups[key] || { lat: coord.lat, lng: coord.lng, dates: [] }).dates.push(date);
@@ -514,11 +520,31 @@ function iconForItem(item, orderNum) {
   if (item.status === "skipped") return pinIconUrl({ color: "#CFCBC2", text: String(orderNum), shape: "visited" });
   return pinIconUrl({ color, text: String(orderNum), shape: "planned" });
 }
+function withoutFarFlights(items) {
+  const far = farFlightIds(items);
+  return far.size ? items.filter((i) => !far.has(i.id)) : items;
+}
+// 비행기로 멀리 떠나는 날(출국일 인천→마드리드 등)엔 출발 공항이 그날 동선과 수백 km 떨어져 있어
+// 지도가 대륙 단위로 줌아웃되고 공항→공항 직선이 그어져 도착 후 동선이 안 보였다. 그날 다른 장소들과
+// 300km 넘게 떨어진 항공편(move) 항목은 지도(핀·경로·화면 범위)에서만 뺀다. 일정 카드는 그대로 둔다.
+const FAR_FLIGHT_KM = 300;
+function farFlightIds(items) {
+  const pts = items.filter((i) => i.lat != null && i.lng != null);
+  const far = new Set();
+  for (const f of pts) {
+    if (f.category !== "move") continue;
+    const others = pts.filter((o) => o !== f && o.category !== "move");
+    if (others.length && others.every((o) => haversineKm(f, o) > FAR_FLIGHT_KM)) far.add(f.id);
+  }
+  return far;
+}
+
 function placeMarkers(items, opts = {}) {
   const bounds = new google.maps.LatLngBounds();
   let any = false;
+  const hide = farFlightIds(items);
   items.forEach((item, idx) => {
-    if (item.lat == null || item.lng == null) return;
+    if (item.lat == null || item.lng == null || hide.has(item.id)) return;
     any = true;
     const pos = { lat: item.lat, lng: item.lng };
     bounds.extend(pos);
@@ -759,7 +785,7 @@ function renderEditScreen() {
   clearMapOverlays();
   if (mapsReady()) {
     const { bounds, any } = placeMarkers(items, { onClick: (it) => { document.getElementById("card-" + it.id)?.scrollIntoView({ block: "center", behavior: "smooth" }); } });
-    drawRoute(items, dc.base, {});
+    drawRoute(withoutFarFlights(items), dc.base, {});
     // 후보 시트가 열려 있으면 지도 뷰는 후보 핀 기준(showCandidateMarkers)이 잡는다.
     // 여기서 일정 기준으로 다시 맞추면 후보 핀이 시트 뒤로 밀려 안 보인다.
     if (any && !A.candidateMarkers.length) A.map.fitBounds(bounds, 40);
@@ -948,15 +974,15 @@ function renderMapScreen() {
     for (let d = 1; d <= daysCount(); d++) {
       const items = itemsForDay(d);
       const r = placeMarkers(items, { opacity: 0.85, onClick });
-      if (r.any) { any = true; bounds.union ? bounds.union(r.bounds) : items.forEach((i) => i.lat != null && bounds.extend({ lat: i.lat, lng: i.lng })); }
-      drawRoute(items, dayColor(d).base, { opacity: 0.8 });
+      if (r.any) { any = true; bounds.union ? bounds.union(r.bounds) : withoutFarFlights(items).forEach((i) => i.lat != null && bounds.extend({ lat: i.lat, lng: i.lng })); }
+      drawRoute(withoutFarFlights(items), dayColor(d).base, { opacity: 0.8 });
     }
   } else {
     const items = itemsForDay(A.mapFilter);
     const r = placeMarkers(items, { onClick });
     any = r.any;
-    items.forEach((i) => i.lat != null && bounds.extend({ lat: i.lat, lng: i.lng }));
-    drawRoute(items, dayColor(A.mapFilter).base, { withLabels: true });
+    withoutFarFlights(items).forEach((i) => i.lat != null && bounds.extend({ lat: i.lat, lng: i.lng }));
+    drawRoute(withoutFarFlights(items), dayColor(A.mapFilter).base, { withLabels: true });
   }
   if (any) A.map.fitBounds(bounds, 50);
 }

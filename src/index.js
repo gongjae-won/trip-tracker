@@ -1,3 +1,10 @@
+// 홈 화면 앱(PWA)은 다시 켤 때마다 start_url(index.html)로 시작해서, 매번 코드를 다시 입력해야 했다.
+// 직전에 연 여행(trip.js가 tf_last_trip에 저장)이 있으면 바로 그 화면으로 보낸다. ⌂ 버튼은 ?home=1로 와서 머문다.
+const LAST_TRIP = (() => { try { return localStorage.getItem("tf_last_trip") || ""; } catch (_) { return ""; } })();
+if (LAST_TRIP && !new URLSearchParams(location.search).has("home")) {
+  location.replace(`trip.html?code=${encodeURIComponent(LAST_TRIP)}`);
+}
+
 const WEEKDAYS = ["일", "월", "화", "수", "목", "금", "토"];
 const WEEKDAY_COLORS = ["#D08A80", "#A8A292", "#A8A292", "#A8A292", "#A8A292", "#A8A292", "#7D9BD6"];
 
@@ -435,6 +442,7 @@ el("createBtn").addEventListener("click", async () => {
 // ---- 코드로 참여 ----
 el("fMyName").value = getSavedName();
 el("jName").value = getSavedName();
+if (LAST_TRIP) el("jCode").value = LAST_TRIP; // 다른 기기·초기화 후 재참여할 때 코드를 다시 찾지 않게
 
 el("joinBtn").addEventListener("click", async () => {
   const code = el("jCode").value.trim().toUpperCase();
