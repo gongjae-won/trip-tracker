@@ -347,7 +347,8 @@ function stateSignature(s) {
       p: (s.participants || []).map((x) => [x.id, x.name, x.color]),
       i: (s.items || []).map((x) => [x.id, x.day_index, x.sort_order, x.place_name, x.category, x.start_time, x.duration_minutes, x.notes, x.status, x.rating, (x.checkins || []).length]),
       e: (s.expenses || []).map((x) => [x.id, x.title, x.amount, x.category, x.spent_on]),
-      c: (s.candidates || []).map((x) => [x.id, x.place_name, x.category, x.notes, x.lat, x.lng])
+      c: (s.candidates || []).map((x) => [x.id, x.place_name, x.category, x.notes, x.lat, x.lng]),
+      k: (s.checklist || []).map((x) => [x.id, x.section, x.title, x.note, x.done, x.done_by])
     });
   } catch (_) { return ""; }
 }
@@ -418,6 +419,7 @@ function showScreen(screen) {
   el("screenEdit").style.display = screen === "edit" ? "flex" : "none";
   el("screenMap").style.display = screen === "map" ? "flex" : "none";
   el("screenToday").style.display = screen === "today" ? "flex" : "none";
+  el("screenPrep").style.display = screen === "prep" ? "flex" : "none";
   el("screenBudget").style.display = screen === "budget" ? "flex" : "none";
   el("screenRetro").style.display = screen === "retro" ? "flex" : "none";
   document.querySelectorAll(".tab-bar button").forEach((btn) => {
@@ -432,6 +434,7 @@ function renderCurrentScreen() {
   if (A.screen === "edit") renderEditScreen();
   else if (A.screen === "map") renderMapScreen();
   else if (A.screen === "today") renderTodayScreen();
+  else if (A.screen === "prep") renderPrepScreen();
   else if (A.screen === "budget") renderBudgetScreen();
   else if (A.screen === "retro") renderRetroScreen();
 }
@@ -1965,6 +1968,193 @@ function openPlaceFormSheet({ mode, dayIndex, item, added = false }) {
       errBox.style.display = ""; errBox.textContent = err.message;
     }
   });
+}
+
+// ---------------- 준비물 ----------------
+// section별 마감은 출발일(귀국 전은 귀국일) 기준 상대 일수. 서버 trip_checklist.section과 같은 키.
+const CHECK_SECTIONS = [
+  { key: "docs", emoji: "📄", label: "서류·예약", offset: -30, dueLabel: "출발 한 달 전까지" },
+  { key: "money", emoji: "💳", label: "돈·통신", offset: -7, dueLabel: "출발 1주 전까지" },
+  { key: "pack", emoji: "🧳", label: "짐 싸기", offset: -2, dueLabel: "출발 2일 전까지" },
+  { key: "day", emoji: "✈️", label: "출발 당일", offset: 0, dueLabel: "출발 당일" },
+  { key: "return", emoji: "🏠", label: "귀국 전", offset: 0, fromEnd: true, dueLabel: "귀국 당일" }
+];
+function addDaysIso(iso, n) {
+  const d = new Date(iso + "T00:00:00");
+  d.setDate(d.getDate() + n);
+  return toLocalIso(d);
+}
+function daysBetween(a, b) {
+  return Math.round((new Date(b + "T00:00:00") - new Date(a + "T00:00:00")) / 86400000);
+}
+
+function renderPrepScreen() {
+  const t = A.tripState.trip;
+  const list = A.tripState.checklist || [];
+  const today = todayIso();
+  const toStart = daysBetween(today, t.start_date);
+  const done = list.filter((c) => c.done).length;
+  const pct = list.length ? Math.round((done / list.length) * 100) : 0;
+
+  const ddayText = toStart > 0 ? `출발까지 D-${toStart}` : toStart === 0 ? "오늘 출발! ✈️" : today <= t.end_date ? "여행 중" : "여행 완료";
+  const summary = `
+    <div class="budget-card">
+      <div class="prep-dday">${ddayText}</div>
+      <div class="prep-dday-sub">${fmtDate(t.start_date)} 출발 · ${list.length ? `${list.length}개 중 ${done}개 준비 완료` : "준비할 것들을 체크해보세요"}</div>
+      ${list.length ? `<div class="budget-bar"><div class="budget-bar-fill" style="width:${pct}%;background:var(--day-3)"></div></div>
+      <div class="budget-bar-caption">${pct === 100 ? "모두 준비됐어요! 즐거운 여행 되세요 🎉" : `${pct}% 준비됨 · 동행자와 함께 체크돼요`}</div>` : ""}
+    </div>`;
+
+  if (!list.length) {
+    el("prepInner").innerHTML = `${summary}
+      <div class="budget-card" style="text-align:center">
+        <div style="font-size:30px">🧳</div>
+        <div style="font-weight:800;margin-top:6px">아직 준비물 목록이 없어요</div>
+        <div class="sheet-desc" style="margin:4px 0 14px">여권·국제운전면허증·환전처럼 ${t.country ? escapeHtml(t.country) + " " : ""}여행에 필요한 기본 항목을 시기별로 채워드려요.</div>
+        <button class="btn btn-primary" id="checkSeedBtn" style="width:100%">기본 준비물 불러오기</button>
+      </div>
+      <button class="add-item-btn check-add" data-section="pack">＋ 직접 추가</button>`;
+  } else {
+    const byId = Object.fromEntries((A.tripState.participants || []).map((p) => [p.id, p]));
+    const sections = CHECK_SECTIONS.map((sec) => {
+      const rows = list.filter((c) => c.section === sec.key);
+      const left = rows.filter((c) => !c.done).length;
+      const due = addDaysIso(sec.fromEnd ? t.end_date : t.start_date, sec.offset);
+      const untilDue = daysBetween(today, due);
+      let tag = "";
+      if (rows.length && !left) tag = '<span class="check-tag ok">완료</span>';
+      else if (left && untilDue < 0) tag = '<span class="check-tag late">마감 지남</span>';
+      else if (left && untilDue <= 3) tag = `<span class="check-tag soon">${untilDue === 0 ? "오늘까지" : `D-${untilDue}`}</span>`;
+      const rowsHtml = rows.map((c) => {
+        const by = c.done && c.done_by ? byId[c.done_by] : null;
+        return `
+          <div class="check-row ${c.done ? "done" : ""}" data-id="${c.id}">
+            <button type="button" class="check-box" aria-label="${c.done ? "체크 해제" : "체크"}">✓</button>
+            <div class="check-body">
+              <div class="check-title">${escapeHtml(c.title)}</div>
+              ${c.note ? `<div class="check-note">${escapeHtml(c.note)}</div>` : ""}
+            </div>
+            ${by ? `<span class="avatar check-by" style="background:${by.color}" title="${escapeHtml(by.name)}">${initials(by.name)}</span>` : ""}
+          </div>`;
+      }).join("");
+      return `
+        <div class="budget-section">
+          <div class="check-sec-head">
+            <span class="check-sec-title">${sec.emoji} ${sec.label}</span>
+            <span class="check-sec-due">${sec.dueLabel} · ${fmtDate(due)}${tag}</span>
+            <span class="check-sec-count">${rows.length - left}/${rows.length}</span>
+          </div>
+          <div class="check-list">
+            ${rowsHtml}
+            <button class="check-add" data-section="${sec.key}">＋ 추가</button>
+          </div>
+        </div>`;
+    }).join("");
+    el("prepInner").innerHTML = summary + sections;
+  }
+
+  const seedBtn = el("checkSeedBtn");
+  if (seedBtn) seedBtn.addEventListener("click", async () => {
+    seedBtn.disabled = true;
+    try {
+      await apiFetch(`/api/trips/${TRIP_CODE}/checklist/seed`, { method: "POST" });
+    } catch (err) {
+      showToast(err.message); // 409(동행자가 먼저 불러옴)여도 아래 새로고침으로 그 목록이 보인다
+    }
+    await refreshState();
+    renderCurrentScreen();
+  });
+  el("prepInner").querySelectorAll(".check-add").forEach((btn) => {
+    btn.addEventListener("click", () => openChecklistSheet({ mode: "add", section: btn.dataset.section }));
+  });
+  el("prepInner").querySelectorAll(".check-row").forEach((row) => {
+    const item = list.find((c) => c.id === row.dataset.id);
+    row.querySelector(".check-box").addEventListener("click", () => toggleChecklistItem(item));
+    row.querySelector(".check-body").addEventListener("click", () => openChecklistSheet({ mode: "edit", item }));
+  });
+}
+
+// 체크는 바로 화면에 반영하고(낙관적 업데이트) 서버 저장이 실패하면 되돌린다.
+async function toggleChecklistItem(item) {
+  const prev = { done: item.done, done_by: item.done_by };
+  item.done = !item.done;
+  item.done_by = item.done ? myParticipant()?.id || null : null;
+  renderPrepScreen();
+  try {
+    await apiFetch(`/api/trips/${TRIP_CODE}/checklist/${item.id}`, {
+      method: "PUT",
+      body: JSON.stringify({ done: item.done, client_id: getClientId() })
+    });
+    await refreshState();
+  } catch (err) {
+    Object.assign(item, prev);
+    showToast(`저장하지 못했어요: ${err.message}`);
+  }
+  if (A.screen === "prep") renderPrepScreen();
+}
+
+function openChecklistSheet({ mode, item, section }) {
+  const isEdit = mode === "edit";
+  const cur = isEdit ? item.section : section || "pack";
+  const secOptions = CHECK_SECTIONS
+    .map((sec) => `<option value="${sec.key}" ${cur === sec.key ? "selected" : ""}>${sec.emoji} ${sec.label}</option>`)
+    .join("");
+  const sheet = openSheet(`
+    <div class="sheet-grab"></div>
+    <div class="sheet-title">${isEdit ? "준비물 수정" : "준비물 추가"}</div>
+    <div class="sheet-desc">동행자 모두에게 함께 보여요.</div>
+    <div style="display:flex;flex-direction:column;gap:12px;margin-top:14px">
+      <div>
+        <div class="field-label">항목</div>
+        <input class="field-input" id="chkTitleInput" placeholder="예: 우산, 카메라 배터리" value="${isEdit ? escapeHtml(item.title) : ""}">
+      </div>
+      <div>
+        <div class="field-label">시기</div>
+        <select class="field-input" id="chkSectionSelect">${secOptions}</select>
+      </div>
+      <div>
+        <div class="field-label">메모 <span style="color:var(--text-disabled);font-weight:500">(선택)</span></div>
+        <input class="field-input" id="chkNoteInput" placeholder="예: 면세점에서 사기" value="${isEdit ? escapeHtml(item.note || "") : ""}">
+      </div>
+      <div class="error-banner" id="chkSheetError" style="display:none"></div>
+      <button class="btn btn-primary" id="chkSheetSubmit">${isEdit ? "저장하기" : "추가하기"}</button>
+      ${isEdit ? '<button class="btn btn-outline" id="chkDeleteBtn" style="color:var(--danger,#E5484D)">삭제하기</button>' : ""}
+    </div>
+  `);
+  if (!isEdit) setTimeout(() => el("chkTitleInput")?.focus(), 50);
+
+  const fail = (msg) => { const e = el("chkSheetError"); e.style.display = ""; e.textContent = msg; };
+  sheet.querySelector("#chkSheetSubmit").addEventListener("click", async () => {
+    const title = el("chkTitleInput").value.trim();
+    if (!title) return fail("항목 이름을 입력해주세요.");
+    const body = { title, section: el("chkSectionSelect").value, note: el("chkNoteInput").value.trim() };
+    try {
+      if (isEdit) {
+        await apiFetch(`/api/trips/${TRIP_CODE}/checklist/${item.id}`, { method: "PUT", body: JSON.stringify(body) });
+      } else {
+        await apiFetch(`/api/trips/${TRIP_CODE}/checklist`, { method: "POST", body: JSON.stringify(body) });
+      }
+      await refreshState();
+      closeSheet();
+      renderCurrentScreen();
+    } catch (err) {
+      fail(err.message);
+    }
+  });
+
+  if (isEdit) {
+    sheet.querySelector("#chkDeleteBtn").addEventListener("click", async () => {
+      try {
+        await apiFetch(`/api/trips/${TRIP_CODE}/checklist/${item.id}`, { method: "DELETE" });
+        await refreshState();
+        closeSheet();
+        renderCurrentScreen();
+        showToast("준비물을 삭제했어요");
+      } catch (err) {
+        fail(err.message);
+      }
+    });
+  }
 }
 
 // ---------------- 경비 ----------------

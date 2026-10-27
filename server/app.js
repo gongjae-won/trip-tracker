@@ -133,7 +133,7 @@ async function loadTripState(trip, { forRead = false } = {}) {
   // 예전엔 items를 먼저 받고 그 id들로 checkins를 2차 조회했다(순차 왕복 2단계). Railway(싱가포르)↔
   // Supabase(서울) 왕복이 매 단계 지연이라, checkins를 items 쿼리에 중첩(embed)해 한 번에 받아온다.
   // 이제 participants/items(+checkins)/expenses 세 쿼리가 전부 병렬 1단계로 끝난다.
-  const [{ data: participants, error: pErr }, { data: items, error: iErr }, { data: expenses, error: eErr }, { data: candidates, error: cErr }] = await Promise.all([
+  const [{ data: participants, error: pErr }, { data: items, error: iErr }, { data: expenses, error: eErr }, { data: candidates, error: cErr }, { data: checklist, error: clErr }] = await Promise.all([
     supabase.from("participants").select("*").eq("trip_id", trip.id).order("created_at"),
     supabase
       .from("itinerary_items")
@@ -151,12 +151,19 @@ async function loadTripState(trip, { forRead = false } = {}) {
       .from("trip_candidates")
       .select("*")
       .eq("trip_id", trip.id)
+      .order("created_at"),
+    supabase
+      .from("trip_checklist")
+      .select("*")
+      .eq("trip_id", trip.id)
+      .order("sort_order")
       .order("created_at")
   ]);
   if (pErr) throw pErr;
   if (iErr) throw iErr;
   if (eErr) throw eErr;
   if (cErr) throw cErr;
+  if (clErr) throw clErr;
 
   // 중첩돼 온 checkins를 프론트가 기대하는 평평한 형태로 변환한다.
   const mapItem = ({ checkins, ...it }) => ({
@@ -174,7 +181,8 @@ async function loadTripState(trip, { forRead = false } = {}) {
     participants,
     items: items.map(mapItem),
     expenses: expenses || [],
-    candidates: candidates || []
+    candidates: candidates || [],
+    checklist: checklist || []
   };
 }
 
@@ -1247,6 +1255,195 @@ app.delete("/api/trips/:code/expenses/:id", async (req, res) => {
     res.status(204).send();
   } catch (err) {
     console.error("[DELETE /api/trips/:code/expenses/:id] 오류:", err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ---------------- 준비물 체크리스트 ----------------
+// 목록은 GET /api/trips/:code 상태에 checklist로 함께 실려 온다.
+const CHECKLIST_SECTIONS = ["docs", "money", "pack", "day", "return"];
+const DOMESTIC_COUNTRIES = ["", "한국", "대한민국", "korea", "south korea"];
+const EUROPE_COUNTRIES = [
+  "스페인", "프랑스", "이탈리아", "독일", "포르투갈", "스위스", "오스트리아", "네덜란드", "벨기에", "체코",
+  "그리스", "헝가리", "폴란드", "크로아티아", "덴마크", "스웨덴", "노르웨이", "핀란드", "아이슬란드",
+  "spain", "france", "italy", "germany", "portugal", "switzerland", "austria", "netherlands", "belgium",
+  "czechia", "czech republic", "greece", "hungary", "poland", "croatia", "denmark", "sweden", "norway", "finland", "iceland"
+];
+
+// 출발 시각 기준 "N시까지 공항 도착" 안내(국제선 3시간, 국내선 1시간 전).
+function airportArrivalNote(flight, hoursBefore) {
+  if (!flight || !flight.time) return "";
+  const [h, m] = flight.time.split(":").map(Number);
+  const t = (h * 60 + m - hoursBefore * 60 + 1440) % 1440;
+  const hhmm = `${String(Math.floor(t / 60)).padStart(2, "0")}:${String(t % 60).padStart(2, "0")}`;
+  const where = flight.airport_name ? `${flight.airport_name}에 ` : "공항에 ";
+  return `${flight.time.slice(0, 5)} 출발 → ${where}${hhmm}까지 도착`;
+}
+
+// 트립 정보(해외/국내, 유럽 여부, 항공편)에 맞춘 기본 준비물 목록.
+function defaultChecklist(trip) {
+  const country = String(trip.country || "").trim().toLowerCase();
+  const overseas = !DOMESTIC_COUNTRIES.includes(country);
+  const europe = EUROPE_COUNTRIES.includes(country);
+  const list = [];
+  const add = (section, title, note = "") => list.push({ section, title, note });
+
+  if (overseas) {
+    add("docs", "여권 유효기간 확인", "출국일 기준 6개월 이상 남아 있어야 안전해요");
+    if (europe) add("docs", "ETIAS(유럽 전자여행허가) 시행 여부 확인", "시행됐다면 출발 전 온라인 신청 필요 · 공식 사이트(travel-europe.europa.eu)에서만 신청");
+    add("docs", "국제운전면허증 발급", "렌터카 운전 시 필수 · 면허시험장·경찰서 당일 발급(여권, 사진, 면허증) · 한국 면허증도 함께 지참");
+    add("docs", "여행자보험 가입", "의료비·휴대품 도난 보장 확인");
+  }
+  add("docs", "숙소 예약 & 확인서 저장");
+  add("docs", "주요 명소·공연·식당 예약", "인기 장소는 수주 전 매진돼요");
+  add("docs", "교통편 예매 (열차·렌터카 등)");
+
+  if (overseas) {
+    add("money", "해외결제 가능 신용카드 확인", "해외 결제 차단 해제, 렌터카는 운전자 본인 명의 신용카드 필요");
+    add("money", "트래블카드 발급 & 충전", "트래블월렛·토스 등 수수료 없는 체크카드");
+    add("money", "현지 현금 소액 환전");
+    add("money", "eSIM/유심 또는 로밍 준비");
+    add("money", "예약 확인서·e티켓 캡처", "현지에서 데이터가 안 될 때 대비");
+  } else {
+    add("money", "예약 확인서 캡처");
+  }
+
+  add("pack", "계절에 맞는 옷 & 겉옷", "출발 전 앱 날씨 탭에서 일자별 기온 확인");
+  add("pack", "편한 신발");
+  add("pack", "상비약", "감기약·소화제·진통제·밴드·개인 복용약");
+  add("pack", "세면도구 & 화장품", overseas ? "액체류는 100ml 이하 용기에 담아 1L 지퍼백 1개(기내)" : "");
+  add("pack", "충전기 & 멀티탭");
+  if (overseas) {
+    add("pack", "전원 어댑터 확인", europe ? "유럽 대부분은 한국과 같은 C/F형 230V라 어댑터 없이 사용 가능" : "여행지 콘센트 규격 확인");
+    add("pack", "소매치기 대비 크로스백·스프링줄");
+  }
+
+  const outNote = airportArrivalNote(trip.flight_out, overseas ? 3 : 1);
+  if (overseas) add("day", "여권", "가장 먼저 챙기기!");
+  add("day", "휴대폰·지갑·신용카드");
+  if (overseas) add("day", "국제운전면허증 + 한국 운전면허증");
+  add("day", "보조배터리", "위탁 수하물 불가 · 기내 반입만 가능");
+  add("day", "공항 도착 시간 확인", outNote || (overseas ? "국제선은 출발 3시간 전 도착 권장" : "출발 1시간 전 도착 권장"));
+
+  if (overseas) add("return", "면세 환급(Tax Free) 서류 챙기기", "공항 환급 키오스크·세관 도장");
+  add("return", "숙소 두고 온 물건 확인");
+  const inNote = airportArrivalNote(trip.flight_in, overseas ? 3 : 1);
+  add("return", "귀국편 공항 도착 시간 확인", inNote);
+  return list;
+}
+
+// 기본 목록 불러오기. 이미 항목이 있으면 중복을 막기 위해 409(두 사람이 동시에 눌러도 한 번만).
+app.post("/api/trips/:code/checklist/seed", async (req, res) => {
+  try {
+    const trip = await findTripByCode(req.params.code);
+    if (!trip) return res.status(404).json({ error: "해당 코드의 여행을 찾을 수 없습니다." });
+
+    const { count, error: cntErr } = await supabase
+      .from("trip_checklist")
+      .select("id", { count: "exact", head: true })
+      .eq("trip_id", trip.id);
+    if (cntErr) throw cntErr;
+    if (count > 0) return res.status(409).json({ error: "이미 준비물 목록이 있어요." });
+
+    const rows = defaultChecklist(trip).map((it, i) => ({ trip_id: trip.id, ...it, sort_order: i }));
+    const { data, error } = await supabase.from("trip_checklist").insert(rows).select();
+    if (error) throw error;
+    res.status(201).json({ checklist: data });
+  } catch (err) {
+    console.error("[POST /api/trips/:code/checklist/seed] 오류:", err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 준비물 추가 (section 맨 뒤에 붙인다)
+app.post("/api/trips/:code/checklist", async (req, res) => {
+  try {
+    const trip = await findTripByCode(req.params.code);
+    if (!trip) return res.status(404).json({ error: "해당 코드의 여행을 찾을 수 없습니다." });
+
+    const { section, title, note } = req.body;
+    if (!title || !title.trim()) return res.status(400).json({ error: "항목 이름(title)은 필수입니다." });
+    const sec = CHECKLIST_SECTIONS.includes(section) ? section : "pack";
+
+    const { data: last, error: lastErr } = await supabase
+      .from("trip_checklist")
+      .select("sort_order")
+      .eq("trip_id", trip.id)
+      .order("sort_order", { ascending: false })
+      .limit(1);
+    if (lastErr) throw lastErr;
+
+    const { data, error } = await supabase
+      .from("trip_checklist")
+      .insert({
+        trip_id: trip.id, section: sec, title: title.trim(), note: (note || "").trim(),
+        sort_order: (last?.[0]?.sort_order ?? -1) + 1
+      })
+      .select()
+      .single();
+    if (error) throw error;
+    res.status(201).json({ item: data });
+  } catch (err) {
+    console.error("[POST /api/trips/:code/checklist] 오류:", err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 준비물 수정 / 체크 토글. done을 보내면 client_id로 누가 체크했는지 기록한다.
+app.put("/api/trips/:code/checklist/:id", async (req, res) => {
+  try {
+    const trip = await findTripByCode(req.params.code);
+    if (!trip) return res.status(404).json({ error: "해당 코드의 여행을 찾을 수 없습니다." });
+
+    const { section, title, note, done, client_id } = req.body;
+    const patch = {};
+    if (title !== undefined) {
+      if (!title.trim()) return res.status(400).json({ error: "항목 이름(title)은 비울 수 없습니다." });
+      patch.title = title.trim();
+    }
+    if (note !== undefined) patch.note = (note || "").trim();
+    if (section !== undefined) {
+      if (!CHECKLIST_SECTIONS.includes(section)) return res.status(400).json({ error: "section이 올바르지 않습니다." });
+      patch.section = section;
+    }
+    if (done !== undefined) {
+      patch.done = !!done;
+      patch.done_at = done ? new Date().toISOString() : null;
+      const participant = done && client_id ? await getParticipant(trip.id, client_id) : null;
+      patch.done_by = participant ? participant.id : null;
+    }
+
+    const { data, error } = await supabase
+      .from("trip_checklist")
+      .update(patch)
+      .eq("id", req.params.id)
+      .eq("trip_id", trip.id)
+      .select()
+      .maybeSingle();
+    if (error) throw error;
+    if (!data) return res.status(404).json({ error: "해당 항목을 찾을 수 없습니다." });
+    res.json({ item: data });
+  } catch (err) {
+    console.error("[PUT /api/trips/:code/checklist/:id] 오류:", err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 준비물 삭제
+app.delete("/api/trips/:code/checklist/:id", async (req, res) => {
+  try {
+    const trip = await findTripByCode(req.params.code);
+    if (!trip) return res.status(404).json({ error: "해당 코드의 여행을 찾을 수 없습니다." });
+
+    const { error } = await supabase
+      .from("trip_checklist")
+      .delete()
+      .eq("id", req.params.id)
+      .eq("trip_id", trip.id);
+    if (error) throw error;
+    res.status(204).send();
+  } catch (err) {
+    console.error("[DELETE /api/trips/:code/checklist/:id] 오류:", err.message);
     res.status(500).json({ error: err.message });
   }
 });
