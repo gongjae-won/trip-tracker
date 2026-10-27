@@ -373,6 +373,7 @@ el("createBtn").addEventListener("click", async () => {
     return showError("여행 이름, 도시, 날짜, 내 이름은 필수예요.");
   }
   if (state.end < state.start) return showError("오는 날은 가는 날보다 늦어야 해요.");
+  if (el("fMasterPw").value.trim().length < 4) return showError("내 PIN(4자리 이상)을 정해주세요. 다른 기기에서 마스터로 이어서 들어올 때 필요해요.");
 
   let accommodation = { mode: state.stayMode };
   if (state.stayMode === "single") {
@@ -449,29 +450,18 @@ el("joinBtn").addEventListener("click", async () => {
   const name = el("jName").value.trim();
   if (!code || !name) return showError("참여 코드와 이름을 입력해주세요.");
 
-  const masterPw = el("jMasterPw").value.trim();
+  const pin = el("jMasterPw").value.trim();
+  if (pin.length < 4) return showError("PIN(4자리 이상)을 입력해주세요.");
   el("joinBtn").disabled = true;
   el("joinBtn").textContent = "참여하는 중...";
   try {
     saveName(name);
+    // 이름 + PIN. 같은 이름이 이미 있으면 서버가 PIN으로 본인 확인 후 이 기기를 그 사람에게 붙인다
+    // (마스터는 마스터 비밀번호가 PIN). 그래서 마스터 로그인을 따로 부르지 않는다.
     await apiFetch(`/api/trips/${code}/join`, {
       method: "POST",
-      body: JSON.stringify({ client_id: getClientId(), name })
+      body: JSON.stringify({ client_id: getClientId(), name, pin })
     });
-    // 마스터 비밀번호를 입력했으면 마스터 로그인까지 시도(틀리면 안내하고 일반 참여는 유지).
-    if (masterPw) {
-      try {
-        await apiFetch(`/api/trips/${code}/master-login`, {
-          method: "POST",
-          body: JSON.stringify({ client_id: getClientId(), name, password: masterPw })
-        });
-      } catch (mErr) {
-        showError(`참여는 됐지만 마스터 로그인 실패: ${mErr.message}`);
-        el("joinBtn").disabled = false;
-        el("joinBtn").textContent = "참여하기";
-        return;
-      }
-    }
     window.location.href = `trip.html?code=${code}`;
   } catch (err) {
     showError(err.message);

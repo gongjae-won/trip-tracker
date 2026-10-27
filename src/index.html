@@ -137,9 +137,9 @@
             <input class="field-input" id="fMyName" placeholder="함께 볼 사람들에게 보여질 이름">
           </div>
           <div>
-            <div class="field-label">마스터 비밀번호 <span style="color:var(--text-muted);font-weight:500">(선택)</span></div>
-            <input type="password" class="field-input" id="fMasterPw" inputmode="numeric" placeholder="다른 기기에서 마스터로 로그인할 때 사용">
-            <div style="font-size:11px;color:var(--text-muted);margin-top:6px">설정하면 다른 폰·브라우저에서도 내 이름 + 이 비밀번호로 마스터로 로그인할 수 있어요.</div>
+            <div class="field-label">내 PIN <span style="color:var(--text-muted);font-weight:500">(4자리 이상 · 마스터 비밀번호)</span></div>
+            <input type="password" class="field-input" id="fMasterPw" inputmode="numeric" placeholder="예: 0704">
+            <div style="font-size:11px;color:var(--text-muted);margin-top:6px">다른 폰·PC·홈 화면 앱에서도 내 이름 + 이 PIN으로 들어오면 마스터로 이어져요.</div>
           </div>
         </div>
       </div>
@@ -157,8 +157,9 @@
             <input class="field-input" id="jName" placeholder="함께 볼 사람들에게 보여질 이름">
           </div>
           <div>
-            <div class="field-label">마스터 비밀번호 <span style="color:var(--text-muted);font-weight:500">(마스터로 로그인할 때만)</span></div>
-            <input type="password" class="field-input" id="jMasterPw" inputmode="numeric" placeholder="일반 참여는 비워두세요">
+            <div class="field-label">PIN <span style="color:var(--text-muted);font-weight:500">(4자리 이상)</span></div>
+            <input type="password" class="field-input" id="jMasterPw" inputmode="numeric" placeholder="처음이면 새로 정하고, 다음부터 같은 PIN">
+            <div style="font-size:11px;color:var(--text-muted);margin-top:6px">같은 이름 + PIN이면 어느 기기에서든 같은 사람으로 이어져요. 만든 사람은 마스터 비밀번호를 입력하세요.</div>
           </div>
           <button class="btn btn-primary" id="joinBtn" style="margin-top:6px">참여하기</button>
         </div>

@@ -66,17 +66,17 @@ function verifyPassword(pw, stored) {
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 // 클라이언트로 트립을 내보내기 전에 비밀번호 해시를 제거한다(민감정보 노출 방지).
-// master_name/master_client_id는 UI 표시/권한 판별에 필요하므로 남긴다.
+// 마스터 판별은 master_participant_id(사람)로 한다. master_client_id(예전 방식, 기기 id)는 내보내지 않는다.
 // forRead=true(읽기전용 조회)면 join_code까지 제거한다 — 읽기전용 링크로 들어온 사람이 참여코드를
 // 알아내 편집 API를 호출하지 못하게 하는 게 이 기능의 핵심이다.
 function sanitizeTrip(trip, { forRead = false } = {}) {
   if (!trip) return trip;
   const { master_password_hash, ...safe } = trip;
   safe.has_master_password = !!master_password_hash;
+  delete safe.master_client_id;
   if (forRead) {
     delete safe.join_code;
     delete safe.read_token;
-    delete safe.master_client_id;
   }
   return safe;
 }
@@ -131,7 +131,7 @@ async function findTripByCode(code) {
   return data;
 }
 
-async function loadTripState(trip, { forRead = false } = {}) {
+async function loadTripState(trip, { forRead = false, cid = "" } = {}) {
   // 예전엔 items를 먼저 받고 그 id들로 checkins를 2차 조회했다(순차 왕복 2단계). Railway(싱가포르)↔
   // Supabase(서울) 왕복이 매 단계 지연이라, checkins를 items 쿼리에 중첩(embed)해 한 번에 받아온다.
   // 이제 participants/items(+checkins)/expenses 세 쿼리가 전부 병렬 1단계로 끝난다.
@@ -180,24 +180,73 @@ async function loadTripState(trip, { forRead = false } = {}) {
 
   return {
     trip: sanitizeTrip(trip, { forRead }),
-    participants,
+    participants: (participants || []).map(publicParticipant),
     items: items.map(mapItem),
     expenses: expenses || [],
     candidates: candidates || [],
-    checklist: checklist || []
+    checklist: checklist || [],
+    // 이 기기가 누구인지. 기기 id(client_id)는 다른 참여자에게 노출하지 않고 본인 것만 서버가 풀어준다.
+    me_id: cid && !forRead ? (await getParticipant(trip.id, cid))?.id || null : null
   };
 }
 
+// ---- 참여자 = 사람, 기기는 여러 개(participant_devices) ----
+// 기기(client_id)로 그 사람을 찾는다. 같은 사람이 폰·PC·홈 화면 앱에서 들어와도 같은 참여자.
 async function getParticipant(tripId, clientId) {
+  if (!clientId) return null;
   const { data, error } = await supabase
-    .from("participants")
-    .select("*")
+    .from("participant_devices")
+    .select("participants(*)")
     .eq("trip_id", tripId)
     .eq("client_id", clientId)
     .maybeSingle();
   if (error) throw error;
+  return data ? data.participants : null;
+}
+async function bindDevice(tripId, participantId, clientId) {
+  const { error } = await supabase
+    .from("participant_devices")
+    .upsert({ trip_id: tripId, client_id: clientId, participant_id: participantId }, { onConflict: "trip_id,client_id" });
+  if (error) throw error;
+}
+async function createParticipant(trip, clientId, name, pin) {
+  const { count } = await supabase
+    .from("participants")
+    .select("id", { count: "exact", head: true })
+    .eq("trip_id", trip.id);
+  const row = {
+    trip_id: trip.id, client_id: clientId, name,
+    color: PALETTE[(count || 0) % PALETTE.length],
+    pin_hash: validPin(pin) ? hashPassword(String(pin).trim()) : null
+  };
+  let { data, error } = await supabase.from("participants").insert(row).select().single();
+  // participants.client_id는 '처음 쓴 기기' 기록일 뿐이라, 기기를 다른 참여자로 옮긴 뒤 겹치면 접미사를 붙인다.
+  if (error && error.code === "23505") {
+    ({ data, error } = await supabase.from("participants").insert({ ...row, client_id: `${clientId}#${Date.now()}` }).select().single());
+  }
+  if (error) throw error;
+  await bindDevice(trip.id, data.id, clientId);
   return data;
 }
+function publicParticipant(p) {
+  const { client_id, pin_hash, ...rest } = p;
+  return { ...rest, has_pin: !!pin_hash };
+}
+function validPin(pin) {
+  return String(pin || "").trim().length >= 4;
+}
+// 마스터의 PIN은 여행을 만들 때 정한 마스터 비밀번호다(따로 PIN을 정했으면 그것도 통과).
+// 반환: true/false, 아직 PIN이 없는 참여자(예전에 들어온 사람)면 null.
+function checkPin(trip, participant, pin) {
+  if (participant.pin_hash) return verifyPassword(pin, participant.pin_hash);
+  if (participant.id === trip.master_participant_id && trip.master_password_hash) return verifyPassword(pin, trip.master_password_hash);
+  return null;
+}
+async function isMasterClient(trip, clientId) {
+  const p = await getParticipant(trip.id, clientId);
+  return !!p && !!trip.master_participant_id && p.id === trip.master_participant_id;
+}
+const sameName = (a, b) => String(a || "").trim().toLowerCase() === String(b || "").trim().toLowerCase();
 
 // 구조화된 JSON 응답은 structured outputs(output_config.format)로 받는다. 예전엔 강제 tool_choice로
 // 받았는데 Sonnet 5.5는 그걸 거부(400)하고, auto로 바꾸면 Haiku 5.5가 가끔 도구 없이 글로 답했다(실측 ~20%).
@@ -706,14 +755,16 @@ app.post("/api/trips", async (req, res) => {
 
     await syncFlightAndStayItems(trip);
 
-    const { data: participant, error: partErr } = await supabase
-      .from("participants")
-      .insert({ trip_id: trip.id, client_id: creator_client_id, name: creator_name, color: PALETTE[0] })
+    const participant = await createParticipant(trip, creator_client_id, creator_name, master_password);
+    const { data: withMaster, error: mErr } = await supabase
+      .from("trips")
+      .update({ master_participant_id: participant.id })
+      .eq("id", trip.id)
       .select()
       .single();
-    if (partErr) throw partErr;
+    if (mErr) throw mErr;
 
-    res.status(201).json({ trip: sanitizeTrip(trip), participant });
+    res.status(201).json({ trip: sanitizeTrip(withMaster), participant: publicParticipant(participant) });
   } catch (err) {
     console.error("[POST /api/trips] 오류:", err.message);
     res.status(500).json({ error: err.message });
@@ -745,7 +796,7 @@ app.get("/api/trips/:code", async (req, res) => {
   try {
     const trip = await findTripByCode(req.params.code);
     if (!trip) return res.status(404).json({ error: "해당 코드의 여행을 찾을 수 없습니다." });
-    const state = await loadTripState(trip);
+    const state = await loadTripState(trip, { cid: String(req.query.cid || "") });
     res.json(state);
   } catch (err) {
     console.error("[GET /api/trips/:code] 오류:", err.message);
@@ -824,40 +875,80 @@ app.put("/api/trips/:code", async (req, res) => {
 // 참여 코드로 입장 (없으면 새 참여자 등록, 있으면 이름만 갱신)
 app.post("/api/trips/:code/join", async (req, res) => {
   try {
-    const { client_id, name } = req.body;
-    if (!client_id || !name) return res.status(400).json({ error: "client_id, name은 필수입니다." });
+    const { client_id, name, pin } = req.body;
+    if (!client_id || !name || !name.trim()) return res.status(400).json({ error: "client_id, name은 필수입니다." });
 
     const trip = await findTripByCode(req.params.code);
     if (!trip) return res.status(404).json({ error: "해당 코드의 여행을 찾을 수 없습니다." });
+    const nm = name.trim();
 
-    const existing = await getParticipant(trip.id, client_id);
-    if (existing) {
-      const { data, error } = await supabase
-        .from("participants")
-        .update({ name })
-        .eq("id", existing.id)
-        .select()
-        .single();
-      if (error) throw error;
-      return res.json({ trip: sanitizeTrip(trip), participant: data });
+    const mine = await getParticipant(trip.id, client_id);
+    if (mine && sameName(mine.name, nm)) return res.json({ trip: sanitizeTrip(trip), participant: publicParticipant(mine) });
+
+    const { data: people, error: pErr } = await supabase.from("participants").select("*").eq("trip_id", trip.id);
+    if (pErr) throw pErr;
+    const same = people.find((p) => sameName(p.name, nm));
+
+    if (same) {
+      // 같은 이름 = 같은 사람이 다른 기기로 돌아온 것. PIN으로 본인 확인 후 이 기기를 그 사람에게 붙인다.
+      const rlKey = `pin:${clientIp(req)}:${trip.id}`;
+      const rlWindow = 15 * 60 * 1000;
+      const rl = rateLimit(rlKey, { max: 10, windowMs: rlWindow });
+      if (rl.limited) {
+        res.setHeader("Retry-After", String(rl.retryAfter));
+        return res.status(429).json({ error: `시도가 너무 많습니다. ${Math.ceil(rl.retryAfter / 60)}분 후에 다시 시도해주세요.` });
+      }
+      const ok = checkPin(trip, same, pin);
+      if (ok === null) {
+        // 예전에 PIN 없이 들어온 참여자: 이번에 정한 PIN이 그 사람의 PIN이 된다.
+        if (!validPin(pin)) return res.status(400).json({ error: "PIN(4자리 이상)을 정해주세요. 다른 기기에서 이어서 들어올 때 필요해요." });
+        const { error } = await supabase.from("participants").update({ pin_hash: hashPassword(String(pin).trim()) }).eq("id", same.id);
+        if (error) throw error;
+      } else if (!ok) {
+        rateAddFailure(rlKey, rlWindow);
+        return res.status(401).json({ error: `'${same.name}' 이름은 이미 있어요. PIN이 맞지 않아요 (다른 사람이라면 다른 이름을 써주세요).` });
+      }
+      rateReset(rlKey);
+      await bindDevice(trip.id, same.id, client_id);
+      return res.json({ trip: sanitizeTrip(trip), participant: publicParticipant(same) });
     }
 
-    const { count, error: countErr } = await supabase
-      .from("participants")
-      .select("id", { count: "exact", head: true })
-      .eq("trip_id", trip.id);
-    if (countErr) throw countErr;
+    if (mine) {
+      // 이 기기가 이미 참여 중인데 새 이름을 쓴 경우: 사람을 새로 만들지 않고 이름만 바꾼다.
+      const { data, error } = await supabase.from("participants").update({ name: nm }).eq("id", mine.id).select().single();
+      if (error) throw error;
+      return res.json({ trip: sanitizeTrip(trip), participant: publicParticipant(data) });
+    }
 
-    const { data: participant, error } = await supabase
-      .from("participants")
-      .insert({ trip_id: trip.id, client_id, name, color: PALETTE[(count || 0) % PALETTE.length] })
-      .select()
-      .single();
-    if (error) throw error;
-
-    res.status(201).json({ trip: sanitizeTrip(trip), participant });
+    if (!validPin(pin)) return res.status(400).json({ error: "PIN(4자리 이상)을 정해주세요. 다른 기기에서 이어서 들어올 때 필요해요." });
+    const participant = await createParticipant(trip, client_id, nm, pin);
+    res.status(201).json({ trip: sanitizeTrip(trip), participant: publicParticipant(participant) });
   } catch (err) {
     console.error("[POST /api/trips/:code/join] 오류:", err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 내 PIN 설정/변경. 이미 이 사람으로 인증된 기기에서만 가능하다(기기가 곧 증명).
+// 마스터는 PIN = 마스터 비밀번호라 둘을 함께 바꾼다.
+app.put("/api/trips/:code/my-pin", async (req, res) => {
+  try {
+    const trip = await findTripByCode(req.params.code);
+    if (!trip) return res.status(404).json({ error: "해당 코드의 여행을 찾을 수 없습니다." });
+    const { client_id, pin } = req.body;
+    const me = await getParticipant(trip.id, client_id);
+    if (!me) return res.status(403).json({ error: "이 여행에 먼저 참여해주세요." });
+    if (!validPin(pin)) return res.status(400).json({ error: "PIN은 4자리 이상으로 정해주세요." });
+    const hash = hashPassword(String(pin).trim());
+    const { error } = await supabase.from("participants").update({ pin_hash: hash }).eq("id", me.id);
+    if (error) throw error;
+    if (me.id === trip.master_participant_id) {
+      const { error: tErr } = await supabase.from("trips").update({ master_password_hash: hash }).eq("id", trip.id);
+      if (tErr) throw tErr;
+    }
+    res.status(204).send();
+  } catch (err) {
+    console.error("[PUT /api/trips/:code/my-pin] 오류:", err.message);
     res.status(500).json({ error: err.message });
   }
 });
@@ -1562,40 +1653,27 @@ app.post("/api/trips/:code/master-login", async (req, res) => {
     }
     rateReset(rlKey); // 성공하면 실패 카운터 리셋
 
-    // 현재 기기를 참여자로 보장(없으면 등록). 이름은 입력값 → 마스터 이름 순으로 사용.
-    const useName = (name && name.trim()) || trip.master_name || "마스터";
-    let participant = await getParticipant(trip.id, client_id);
-    if (participant) {
-      const { data, error } = await supabase
-        .from("participants")
-        .update({ name: useName })
-        .eq("id", participant.id)
-        .select()
-        .single();
-      if (error) throw error;
-      participant = data;
-    } else {
-      const { count } = await supabase
-        .from("participants")
-        .select("id", { count: "exact", head: true })
-        .eq("trip_id", trip.id);
-      const { data, error } = await supabase
-        .from("participants")
-        .insert({ trip_id: trip.id, client_id, name: useName, color: PALETTE[(count || 0) % PALETTE.length] })
-        .select()
-        .single();
-      if (error) throw error;
+    // 이 기기를 마스터 참여자(사람)에게 붙인다. 마스터 참여자가 없던 예전 여행이면 새로 만든다.
+    let participant = null;
+    if (trip.master_participant_id) {
+      const { data } = await supabase.from("participants").select("*").eq("id", trip.master_participant_id).maybeSingle();
       participant = data;
     }
+    if (!participant) {
+      const useName = (name && name.trim()) || trip.master_name || "마스터";
+      participant = (await getParticipant(trip.id, client_id)) || (await createParticipant(trip, client_id, useName, null));
+    }
+    await bindDevice(trip.id, participant.id, client_id);
 
     const { data: updatedTrip, error: updErr } = await supabase
       .from("trips")
-      .update({ master_client_id: client_id })
+      .update({ master_participant_id: participant.id })
       .eq("id", trip.id)
       .select()
       .single();
     if (updErr) throw updErr;
 
+    participant = publicParticipant(participant);
     res.json({ trip: sanitizeTrip(updatedTrip), participant });
   } catch (err) {
     console.error("[POST /api/trips/:code/master-login] 오류:", err.message);
@@ -1611,7 +1689,7 @@ app.delete("/api/trips/:code/participants/:id", async (req, res) => {
     if (!trip) return res.status(404).json({ error: "해당 코드의 여행을 찾을 수 없습니다." });
 
     const requester = req.body.requester_client_id || req.query.requester_client_id;
-    if (!trip.master_client_id || trip.master_client_id !== requester) {
+    if (!(await isMasterClient(trip, requester))) {
       return res.status(403).json({ error: "참여자 삭제는 만든 사람만 할 수 있습니다." });
     }
 
@@ -1623,7 +1701,7 @@ app.delete("/api/trips/:code/participants/:id", async (req, res) => {
       .maybeSingle();
     if (tErr) throw tErr;
     if (!target) return res.status(404).json({ error: "해당 참여자를 찾을 수 없습니다." });
-    if (target.client_id === trip.master_client_id) {
+    if (target.id === trip.master_participant_id) {
       return res.status(400).json({ error: "만든 사람은 삭제할 수 없습니다." });
     }
 
@@ -1637,6 +1715,43 @@ app.delete("/api/trips/:code/participants/:id", async (req, res) => {
     res.status(204).send();
   } catch (err) {
     console.error("[DELETE /api/trips/:code/participants/:id] 오류:", err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 참여자 합치기: 같은 사람이 중복으로 들어와 생긴 참여자(source)를 진짜 참여자(into)로 합친다.
+// 체크인·준비물 체크·기기를 모두 옮기고 source를 지운다. 마스터만 가능.
+app.post("/api/trips/:code/participants/:id/merge", async (req, res) => {
+  try {
+    const trip = await findTripByCode(req.params.code);
+    if (!trip) return res.status(404).json({ error: "해당 코드의 여행을 찾을 수 없습니다." });
+    const { requester_client_id, into_id } = req.body;
+    if (!(await isMasterClient(trip, requester_client_id))) {
+      return res.status(403).json({ error: "참여자 합치기는 만든 사람만 할 수 있습니다." });
+    }
+    const sourceId = req.params.id;
+    if (!into_id || into_id === sourceId) return res.status(400).json({ error: "합칠 대상을 골라주세요." });
+    if (sourceId === trip.master_participant_id) return res.status(400).json({ error: "만든 사람을 다른 참여자로 합칠 수는 없어요. 반대로 합쳐주세요." });
+    const { data: both, error: bErr } = await supabase.from("participants").select("id").eq("trip_id", trip.id).in("id", [sourceId, into_id]);
+    if (bErr) throw bErr;
+    if ((both || []).length !== 2) return res.status(404).json({ error: "해당 참여자를 찾을 수 없습니다." });
+
+    const { data: cks, error: cErr } = await supabase.from("checkins").select("item_id, checked_in_at").eq("participant_id", sourceId);
+    if (cErr) throw cErr;
+    if (cks.length) {
+      const { error } = await supabase.from("checkins")
+        .upsert(cks.map((c) => ({ ...c, participant_id: into_id })), { onConflict: "item_id,participant_id", ignoreDuplicates: true });
+      if (error) throw error;
+    }
+    for (const [table, col] of [["trip_checklist", "done_by"], ["participant_devices", "participant_id"]]) {
+      const { error } = await supabase.from(table).update({ [col]: into_id }).eq(col, sourceId);
+      if (error) throw error;
+    }
+    const { error: dErr } = await supabase.from("participants").delete().eq("id", sourceId).eq("trip_id", trip.id);
+    if (dErr) throw dErr;
+    res.status(204).send();
+  } catch (err) {
+    console.error("[POST /api/trips/:code/participants/:id/merge] 오류:", err.message);
     res.status(500).json({ error: err.message });
   }
 });

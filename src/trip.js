@@ -5,7 +5,8 @@ const TRIP_CODE = (qs.get("code") || "").toUpperCase();
 const READ_TOKEN = qs.get("rt") || "";
 const READ_ONLY = !!READ_TOKEN || qs.get("ro") === "1";
 // 상태 조회 경로: 읽기전용 토큰이면 join_code를 안 쓰는 ro 엔드포인트, 아니면 코드 기반.
-const STATE_PATH = READ_TOKEN ? `/api/trips/ro/${READ_TOKEN}` : `/api/trips/${TRIP_CODE}`;
+// cid: 이 기기가 어느 참여자인지 서버가 me_id로 알려준다(다른 참여자의 기기 id는 내려오지 않는다).
+const STATE_PATH = READ_TOKEN ? `/api/trips/ro/${READ_TOKEN}` : `/api/trips/${TRIP_CODE}?cid=${encodeURIComponent(getClientId())}`;
 
 const A = {
   screen: "edit",
@@ -45,8 +46,7 @@ function itemsForDay(dayIndex) {
   return A.tripState.items.filter((i) => i.day_index === dayIndex).sort((a, b) => a.sort_order - b.sort_order);
 }
 function myParticipant() {
-  const cid = getClientId();
-  return A.tripState.participants.find((p) => p.client_id === cid);
+  return A.tripState.participants.find((p) => p.id === A.tripState.me_id);
 }
 function fmtTime(t) {
   if (!t) return "";
@@ -103,24 +103,30 @@ function showJoinGate() {
   openSheet(`
     <div class="sheet-grab"></div>
     <div class="sheet-title">${escapeHtml(A.tripState.trip.name)} 참여하기</div>
-    <div class="sheet-desc">이름을 입력하면 이 여행에 함께 참여할 수 있어요.</div>
+    <div class="sheet-desc">이름과 PIN(4자리 이상)을 정해주세요. 다른 기기에서도 같은 이름 + PIN이면 같은 사람으로 이어져요. 만든 사람은 마스터 비밀번호를 입력하세요.</div>
     <div style="margin-top:14px;display:flex;flex-direction:column;gap:10px">
       <input class="field-input" id="gateName" placeholder="이름" value="${escapeHtml(savedName)}">
+      <input type="password" class="field-input" id="gatePin" inputmode="numeric" placeholder="PIN (4자리 이상)">
       <button class="btn btn-primary" id="gateJoinBtn">참여하기</button>
       <div id="gateError" class="error-banner" style="display:none;margin:0"></div>
     </div>
   `, { dismissable: false });
   el("gateJoinBtn").addEventListener("click", async () => {
     const name = el("gateName").value.trim();
+    const pin = el("gatePin").value.trim();
     if (!name) return;
+    if (pin.length < 4) {
+      el("gateError").style.display = ""; el("gateError").textContent = "PIN(4자리 이상)을 입력해주세요.";
+      return;
+    }
     el("gateJoinBtn").disabled = true;
     try {
       saveName(name);
-      const res = await apiFetch(`/api/trips/${TRIP_CODE}/join`, {
+      await apiFetch(`/api/trips/${TRIP_CODE}/join`, {
         method: "POST",
-        body: JSON.stringify({ client_id: getClientId(), name })
+        body: JSON.stringify({ client_id: getClientId(), name, pin })
       });
-      A.tripState.participants.push(res.participant);
+      await refreshState(); // me_id를 다시 받아야 이 기기가 누구인지 안다
       closeSheet();
       enterApp();
     } catch (err) {
@@ -1160,7 +1166,7 @@ function saveQueue(q) {
 function applyQueue(state) {
   const q = READ_ONLY ? [] : loadQueue();
   if (!q.length || !state) return;
-  const me = state.participants.find((p) => p.client_id === getClientId());
+  const me = state.participants.find((p) => p.id === state.me_id);
   for (const op of q) {
     const item = state.items.find((i) => i.id === op.itemId);
     if (!item) continue;
@@ -1480,26 +1486,29 @@ function openCandidateSheet() {
 
 function openInviteSheet() {
   const link = `${window.location.origin}${window.location.pathname}?code=${TRIP_CODE}`;
-  const masterId = A.tripState.trip.master_client_id;
-  const isMaster = masterId && masterId === getClientId();
+  const masterId = A.tripState.trip.master_participant_id;
+  const meId = A.tripState.me_id;
+  const isMaster = !!masterId && masterId === meId;
+  const me = myParticipant();
   const rows = A.tripState.participants
     .map((p) => {
-      const pIsMaster = p.client_id === masterId;
-      const delBtn = isMaster && !pIsMaster
-        ? `<button type="button" class="member-del" data-id="${p.id}" aria-label="참여자 삭제">✕</button>`
-        : `<span class="mrole">${pIsMaster ? "만든 사람" : "참여 중"}</span>`;
+      const pIsMaster = p.id === masterId;
+      const role = `<span class="mrole">${pIsMaster ? "만든 사람" : "참여 중"}${p.id === meId ? " · 나" : ""}${p.has_pin || pIsMaster ? "" : " · PIN 없음"}</span>`;
+      const tools = isMaster && !pIsMaster
+        ? `<button type="button" class="member-merge" data-id="${p.id}">합치기</button><button type="button" class="member-del" data-id="${p.id}" aria-label="참여자 삭제">✕</button>`
+        : "";
       return `
       <div class="member-row">
         <span class="avatar" style="background:${p.color}">${initials(p.name)}</span>
         <span class="mname">${escapeHtml(p.name)}</span>
-        ${delBtn}
+        ${role}${tools}
       </div>`;
     })
     .join("");
   openSheet(`
     <div class="sheet-grab"></div>
     <div class="sheet-title">동행자 초대</div>
-    <div class="sheet-desc">링크를 받은 사람은 이름만 입력하면 함께 볼 수 있어요. 링크 대신 참여 코드를 직접 알려줘도 돼요("코드로 참여하기"에 입력).</div>
+    <div class="sheet-desc">링크를 받은 사람은 이름과 PIN을 정하면 함께 볼 수 있어요. 링크 대신 참여 코드를 직접 알려줘도 돼요("코드로 참여하기"에 입력).</div>
     <div class="field-label" style="margin-top:14px">참여 코드</div>
     <div class="invite-link-box">
       <span style="font-weight:800;font-size:16px;letter-spacing:3px">${escapeHtml(TRIP_CODE)}</span>
@@ -1514,8 +1523,9 @@ function openInviteSheet() {
       <button class="btn btn-outline" id="copyRoLinkBtn" style="flex:1">👀 읽기 전용 링크</button>
       <button class="btn btn-outline" id="exportIcsBtn" style="flex:1">📅 캘린더(.ics)</button>
     </div>
-    ${isMaster ? '<div style="font-size:11.5px;color:var(--text-muted);margin-top:16px;margin-bottom:-4px">같은 사람이 다른 기기로 들어오면 중복 등록돼요. ✕로 정리할 수 있어요.</div>' : ""}
+    ${isMaster ? '<div style="font-size:11.5px;color:var(--text-muted);margin-top:16px;margin-bottom:-4px">같은 사람이 중복으로 보이면 "합치기"로 하나로 만들 수 있어요(체크인 기록도 함께 옮겨져요).</div>' : ""}
     <div style="display:flex;flex-direction:column;gap:10px;margin-top:16px">${rows}</div>
+    ${me ? `<button class="btn btn-outline" id="myPinBtn" style="margin-top:16px;width:100%">${me.has_pin || isMaster ? "🔒 내 PIN 변경" : "⚠️ 내 PIN 설정 — 다른 기기에서 이어서 쓰려면 필요해요"}</button>` : ""}
     ${!isMaster && A.tripState.trip.has_master_password ? '<button class="btn btn-outline" id="masterLoginBtn" style="margin-top:16px">🔑 마스터로 로그인</button>' : ""}
   `);
 
@@ -1524,6 +1534,14 @@ function openInviteSheet() {
     mlBtn.addEventListener("click", () => openMasterLoginSheet());
   }
 
+  const pinBtn = el("myPinBtn");
+  if (pinBtn) pinBtn.addEventListener("click", openMyPinSheet);
+  el("sheetRoot").querySelectorAll(".member-merge").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const p = A.tripState.participants.find((x) => x.id === btn.dataset.id);
+      if (p) openMergeSheet(p);
+    });
+  });
   el("sheetRoot").querySelectorAll(".member-del").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const p = A.tripState.participants.find((x) => x.id === btn.dataset.id);
@@ -1669,6 +1687,68 @@ function openMasterLoginSheet() {
       showToast("마스터로 로그인했어요");
     } catch (err) {
       btn.disabled = false; btn.textContent = "로그인";
+      errBox.style.display = ""; errBox.textContent = err.message;
+    }
+  });
+}
+
+// 중복 참여자(source)를 고른 사람에게 합친다. 체크인·준비물 체크·기기가 옮겨지고 source는 사라진다.
+function openMergeSheet(source) {
+  const targets = A.tripState.participants.filter((p) => p.id !== source.id);
+  const sheet = openSheet(`
+    <div class="sheet-grab"></div>
+    <div class="sheet-title">'${escapeHtml(source.name)}' 합치기</div>
+    <div class="sheet-desc">같은 사람인 참여자를 고르세요. '${escapeHtml(source.name)}'의 체크인과 기기가 그 사람에게 옮겨지고, '${escapeHtml(source.name)}'은 목록에서 사라져요.</div>
+    <div style="display:flex;flex-direction:column;gap:8px;margin-top:14px">
+      ${targets.map((p) => `<button class="btn btn-outline merge-target" data-id="${p.id}" style="display:flex;align-items:center;gap:10px;justify-content:flex-start">
+        <span class="avatar" style="background:${p.color};width:26px;height:26px;font-size:11px">${initials(p.name)}</span>${escapeHtml(p.name)}${p.id === A.tripState.trip.master_participant_id ? " (만든 사람)" : ""}</button>`).join("")}
+      <div class="error-banner" id="mergeError" style="display:none"></div>
+    </div>
+  `);
+  sheet.querySelectorAll(".merge-target").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      try {
+        await apiFetch(`/api/trips/${TRIP_CODE}/participants/${source.id}/merge`, {
+          method: "POST",
+          body: JSON.stringify({ requester_client_id: getClientId(), into_id: btn.dataset.id })
+        });
+        await refreshState();
+        renderHeader();
+        renderCurrentScreen();
+        closeSheet();
+        openInviteSheet();
+        showToast("참여자를 합쳤어요");
+      } catch (err) {
+        btn.disabled = false;
+        const e = el("mergeError"); e.style.display = ""; e.textContent = err.message;
+      }
+    });
+  });
+}
+
+function openMyPinSheet() {
+  const isMaster = A.tripState.trip.master_participant_id === A.tripState.me_id;
+  const sheet = openSheet(`
+    <div class="sheet-grab"></div>
+    <div class="sheet-title">내 PIN</div>
+    <div class="sheet-desc">다른 폰·PC·홈 화면 앱에서 이름 + 이 PIN으로 들어오면 같은 사람으로 이어져요.${isMaster ? " 만든 사람은 마스터 비밀번호도 같이 바뀌어요." : ""}</div>
+    <div style="display:flex;flex-direction:column;gap:12px;margin-top:14px">
+      <input type="password" class="field-input" id="myPinInput" inputmode="numeric" placeholder="새 PIN (4자리 이상)">
+      <div class="error-banner" id="myPinError" style="display:none"></div>
+      <button class="btn btn-primary" id="myPinSave">저장하기</button>
+    </div>
+  `);
+  sheet.querySelector("#myPinSave").addEventListener("click", async () => {
+    const pin = el("myPinInput").value.trim();
+    const errBox = el("myPinError");
+    if (pin.length < 4) { errBox.style.display = ""; errBox.textContent = "PIN은 4자리 이상으로 정해주세요."; return; }
+    try {
+      await apiFetch(`/api/trips/${TRIP_CODE}/my-pin`, { method: "PUT", body: JSON.stringify({ client_id: getClientId(), pin }) });
+      await refreshState();
+      closeSheet();
+      showToast("PIN을 저장했어요");
+    } catch (err) {
       errBox.style.display = ""; errBox.textContent = err.message;
     }
   });
