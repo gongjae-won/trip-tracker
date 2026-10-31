@@ -819,7 +819,8 @@ function itemBadge(item) {
   if (item.is_added) return '<span class="badge badge-added">즉흥</span>';
   if (item.category === "stay" || item.category === "move") return "";
   if (item.is_ai) return '<span class="badge badge-ai">AI 추천</span>';
-  return '<span class="badge badge-user">직접 추가</span>';
+  // AI가 만든 게 아니면 사용자(우리)가 정하거나 직접 넣은 일정. 구분이 한눈에 보이도록 '우리 일정'으로 표시한다.
+  return '<span class="badge badge-ours">우리 일정</span>';
 }
 
 function renderItemCard(item, orderNum) {

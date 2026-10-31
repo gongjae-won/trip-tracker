@@ -34,6 +34,7 @@
 
   --badge-ai-bg: #EEF2FB; --badge-ai-fg: #5A79C4;
   --badge-user-bg: #F2EFE7; --badge-user-fg: #8B8578;
+  --badge-ours-bg: #E3F3EA; --badge-ours-fg: #1F7A4D;
   --badge-added-bg: #EFE7FA; --badge-added-fg: #8A63C4;
   --diff-add-bg: #F2FBF6; --diff-add-border: #BFE5D0; --diff-add-badge-bg: #DFF3E9; --diff-add-badge-fg: #2E8A5F;
   --diff-del-bg: #FDF4F3; --diff-del-border: #F2CFC9; --diff-del-badge-bg: #FBE3E0; --diff-del-badge-fg: #C25248;
@@ -327,6 +328,7 @@ a:hover { color: #2F5FB8; text-decoration: underline; }
 .item-card .item-more-btn:hover { background: var(--border); color: var(--text-secondary); }
 .badge { font-size: 9.5px; font-weight: 800; padding: 2.5px 6px; border-radius: var(--radius-badge); }
 .badge-user { background: var(--badge-user-bg); color: var(--badge-user-fg); }
+.badge-ours { background: var(--badge-ours-bg); color: var(--badge-ours-fg); }
 .badge-added { background: var(--badge-added-bg); color: var(--badge-added-fg); }
 .badge-ai { background: var(--badge-ai-bg); color: var(--badge-ai-fg); }
 
