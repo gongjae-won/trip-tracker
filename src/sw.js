@@ -14,7 +14,7 @@ self.addEventListener("install", (e) => {
 self.addEventListener("activate", (e) => {
   e.waitUntil(
     caches.keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
+      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE && !k.startsWith("tf-tickets-")).map((k) => caches.delete(k))))
       .then(() => self.clients.claim())
   );
 });
@@ -25,6 +25,8 @@ self.addEventListener("fetch", (e) => {
   const url = new URL(req.url);
   // 지도/날씨 등 외부 리소스는 서비스 워커가 관여하지 않는다(브라우저 기본 처리).
   if (url.hostname.includes("googleapis") || url.hostname.includes("gstatic") || url.hostname.includes("open-meteo")) return;
+  // 티켓 파일은 trip.js가 자기 캐시(tf-tickets-*)로 직접 관리한다.
+  if (/\/tickets\/[^/]+\/file$/.test(url.pathname)) return;
 
   // 앱 셸(동일 오리진) + API(Railway) 모두 네트워크 우선, 실패 시 캐시로 폴백.
   e.respondWith(

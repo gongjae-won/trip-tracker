@@ -77,6 +77,7 @@ function sanitizeTrip(trip, { forRead = false } = {}) {
   if (forRead) {
     delete safe.join_code;
     delete safe.read_token;
+    delete safe.master_participant_id;
   }
   return safe;
 }
@@ -150,7 +151,7 @@ async function loadTripState(trip, { forRead = false, cid = "" } = {}) {
   // 예전엔 items를 먼저 받고 그 id들로 checkins를 2차 조회했다(순차 왕복 2단계). Railway(싱가포르)↔
   // Supabase(서울) 왕복이 매 단계 지연이라, checkins를 items 쿼리에 중첩(embed)해 한 번에 받아온다.
   // 이제 participants/items(+checkins)/expenses 세 쿼리가 전부 병렬 1단계로 끝난다.
-  const [{ data: participants, error: pErr }, { data: items, error: iErr }, { data: expenses, error: eErr }, { data: candidates, error: cErr }, { data: checklist, error: clErr }] = await Promise.all([
+  const [{ data: participants, error: pErr }, { data: items, error: iErr }, { data: expenses, error: eErr }, { data: candidates, error: cErr }, { data: checklist, error: clErr }, { data: tickets, error: tErr }] = await Promise.all([
     supabase.from("participants").select("*").eq("trip_id", trip.id).order("created_at"),
     supabase
       .from("itinerary_items")
@@ -174,8 +175,17 @@ async function loadTripState(trip, { forRead = false, cid = "" } = {}) {
       .select("*")
       .eq("trip_id", trip.id)
       .order("sort_order")
-      .order("created_at")
+      .order("created_at"),
+    // 티켓은 읽기 전용 링크에 내려주지 않는다.
+    forRead
+      ? Promise.resolve({ data: [], error: null })
+      : supabase
+          .from("item_tickets")
+          .select("id, item_id, file_name, mime, size_bytes")
+          .eq("trip_id", trip.id)
+          .order("created_at")
   ]);
+  if (tErr) throw tErr;
   if (pErr) throw pErr;
   if (iErr) throw iErr;
   if (eErr) throw eErr;
@@ -185,6 +195,9 @@ async function loadTripState(trip, { forRead = false, cid = "" } = {}) {
   // 중첩돼 온 checkins를 프론트가 기대하는 평평한 형태로 변환한다.
   const mapItem = ({ checkins, ...it }) => ({
     ...it,
+    // 읽기 전용 링크는 일정만 보여 준다. 예약번호 같은 예약 정보는 빼고 예약 상태만 남긴다.
+    ...(forRead ? { booking_info: null } : {}),
+    tickets: (tickets || []).filter((t) => t.item_id === it.id),
     checkins: (checkins || []).map((c) => ({
       participantId: c.participants.id,
       name: c.participants.name,
@@ -199,7 +212,8 @@ async function loadTripState(trip, { forRead = false, cid = "" } = {}) {
     items: items.map(mapItem),
     expenses: expenses || [],
     candidates: candidates || [],
-    checklist: checklist || [],
+    // 준비물 메모에도 예약번호가 들어갈 수 있어 읽기 전용에는 항목 이름과 체크 상태만 준다.
+    checklist: forRead ? (checklist || []).map((c) => ({ ...c, note: "" })) : checklist || [],
     // 이 기기가 누구인지. 기기 id(client_id)는 다른 참여자에게 노출하지 않고 본인 것만 서버가 풀어준다.
     me_id: cid && !forRead ? (await getParticipant(trip.id, cid))?.id || null : null
   };
@@ -460,6 +474,8 @@ app.use((req, res, next) => {
   if (req.method === "OPTIONS") return res.sendStatus(204);
   next();
 });
+// 티켓 업로드만 큰 본문을 받는다. 전역 파서보다 먼저 등록해야 기본 한도(100kb)에 걸리지 않는다.
+app.use("/api/trips/:code/items/:itemId/tickets", express.json({ limit: "15mb" }));
 app.use(express.json());
 app.use(express.static(path.join(__dirname, "../src")));
 
@@ -1263,10 +1279,142 @@ app.patch("/api/trips/:code/items/:itemId/status", async (req, res) => {
 });
 
 // 일정 항목 삭제
+// ---------------- 티켓·바우처 파일 ----------------
+// 파일은 비공개 버킷에 두고 항상 서버를 거쳐 받는다. 참여 코드를 아는 사람만 접근하고, 읽기 토큰으로는 받을 수 없다.
+const TICKET_BUCKET = "trip-tickets";
+const TICKET_MAX_BYTES = 10 * 1024 * 1024;
+const TICKET_MAX_PER_ITEM = 5;
+const TICKET_TYPES = { "application/pdf": "pdf", "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp" };
+
+// 브라우저가 알려 준 형식을 믿지 않고 파일 앞부분으로 실제 형식을 확인한다.
+function ticketBytesMatch(buf, mime) {
+  if (mime === "application/pdf") return buf.subarray(0, 5).toString("latin1") === "%PDF-";
+  if (mime === "image/png") return buf.subarray(0, 4).toString("hex") === "89504e47";
+  if (mime === "image/jpeg") return buf.subarray(0, 3).toString("hex") === "ffd8ff";
+  if (mime === "image/webp") return buf.subarray(8, 12).toString("latin1") === "WEBP";
+  return false;
+}
+
+app.post("/api/trips/:code/items/:itemId/tickets", async (req, res) => {
+  try {
+    const trip = await findTripByCode(req.params.code);
+    if (!trip) return res.status(404).json({ error: "해당 코드의 여행을 찾을 수 없습니다." });
+
+    const rlKey = `ticket:${clientIp(req)}`;
+    const rl = rateLimit(rlKey, { max: 30, windowMs: AI_WINDOW_MS });
+    if (rl.limited) return res.status(429).json({ error: "파일을 너무 많이 올렸어요. 잠시 뒤에 다시 시도해주세요." });
+    rateAddFailure(rlKey, AI_WINDOW_MS);
+
+    const { file_name, mime, data } = req.body;
+    if (!TICKET_TYPES[mime]) return res.status(400).json({ error: "PDF, PNG, JPG, WEBP 파일만 올릴 수 있어요." });
+    if (typeof data !== "string" || !data) return res.status(400).json({ error: "파일이 비어 있어요." });
+    const buf = Buffer.from(data, "base64");
+    if (buf.length === 0) return res.status(400).json({ error: "파일이 비어 있어요." });
+    if (buf.length > TICKET_MAX_BYTES) return res.status(413).json({ error: "파일은 10MB까지 올릴 수 있어요." });
+    if (!ticketBytesMatch(buf, mime)) return res.status(400).json({ error: "파일 형식이 올바르지 않아요." });
+
+    const { data: item, error: itemErr } = await supabase
+      .from("itinerary_items")
+      .select("id, category")
+      .eq("id", req.params.itemId)
+      .eq("trip_id", trip.id)
+      .maybeSingle();
+    if (itemErr) throw itemErr;
+    if (!item) return res.status(404).json({ error: "해당 일정 항목을 찾을 수 없습니다." });
+    // 숙소·항공편 항목은 여행 설정을 저장할 때 다시 만들어져 티켓이 함께 사라진다.
+    if (item.category === "stay" || item.category === "move") {
+      return res.status(400).json({ error: "숙소·항공편 항목에는 티켓을 붙일 수 없어요." });
+    }
+
+    const { count, error: countErr } = await supabase
+      .from("item_tickets")
+      .select("id", { count: "exact", head: true })
+      .eq("item_id", item.id);
+    if (countErr) throw countErr;
+    if (count >= TICKET_MAX_PER_ITEM) return res.status(400).json({ error: `일정 하나에 ${TICKET_MAX_PER_ITEM}개까지 올릴 수 있어요.` });
+
+    const name = String(file_name || "ticket").replace(/[\\/\u0000-\u001f]/g, "_").slice(0, 120) || "ticket";
+    const storagePath = `${trip.id}/${item.id}/${crypto.randomUUID()}.${TICKET_TYPES[mime]}`;
+    const { error: upErr } = await supabase.storage.from(TICKET_BUCKET).upload(storagePath, buf, { contentType: mime });
+    if (upErr) throw upErr;
+
+    const { data: ticket, error } = await supabase
+      .from("item_tickets")
+      .insert({ trip_id: trip.id, item_id: item.id, file_name: name, mime, size_bytes: buf.length, storage_path: storagePath })
+      .select("id, item_id, file_name, mime, size_bytes")
+      .single();
+    if (error) {
+      await supabase.storage.from(TICKET_BUCKET).remove([storagePath]);
+      throw error;
+    }
+    res.status(201).json({ ticket });
+  } catch (err) {
+    console.error("[POST tickets] 오류:", err.message);
+    res.status(500).json({ error: "파일을 올리지 못했어요." });
+  }
+});
+
+app.get("/api/trips/:code/tickets/:id/file", async (req, res) => {
+  try {
+    const trip = await findTripByCode(req.params.code);
+    if (!trip) return res.status(404).json({ error: "해당 코드의 여행을 찾을 수 없습니다." });
+    const { data: ticket, error } = await supabase
+      .from("item_tickets")
+      .select("file_name, mime, storage_path")
+      .eq("id", req.params.id)
+      .eq("trip_id", trip.id)
+      .maybeSingle();
+    if (error) throw error;
+    if (!ticket) return res.status(404).json({ error: "티켓을 찾을 수 없습니다." });
+    const { data: blob, error: dlErr } = await supabase.storage.from(TICKET_BUCKET).download(ticket.storage_path);
+    if (dlErr) throw dlErr;
+    res.setHeader("Content-Type", ticket.mime);
+    res.setHeader("Content-Disposition", `inline; filename*=UTF-8''${encodeURIComponent(ticket.file_name)}`);
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Cache-Control", "private, no-store");
+    res.send(Buffer.from(await blob.arrayBuffer()));
+  } catch (err) {
+    console.error("[GET ticket file] 오류:", err.message);
+    res.status(500).json({ error: "파일을 불러오지 못했어요." });
+  }
+});
+
+app.delete("/api/trips/:code/tickets/:id", async (req, res) => {
+  try {
+    const trip = await findTripByCode(req.params.code);
+    if (!trip) return res.status(404).json({ error: "해당 코드의 여행을 찾을 수 없습니다." });
+    const { data: ticket, error } = await supabase
+      .from("item_tickets")
+      .select("id, storage_path")
+      .eq("id", req.params.id)
+      .eq("trip_id", trip.id)
+      .maybeSingle();
+    if (error) throw error;
+    if (!ticket) return res.status(404).json({ error: "티켓을 찾을 수 없습니다." });
+    await supabase.storage.from(TICKET_BUCKET).remove([ticket.storage_path]);
+    const { error: delErr } = await supabase.from("item_tickets").delete().eq("id", ticket.id);
+    if (delErr) throw delErr;
+    res.status(204).send();
+  } catch (err) {
+    console.error("[DELETE ticket] 오류:", err.message);
+    res.status(500).json({ error: "파일을 지우지 못했어요." });
+  }
+});
+
 app.delete("/api/trips/:code/items/:itemId", async (req, res) => {
   try {
     const trip = await findTripByCode(req.params.code);
     if (!trip) return res.status(404).json({ error: "해당 코드의 여행을 찾을 수 없습니다." });
+
+    // 일정이 지워지면 티켓 행은 함께 지워지므로(cascade) 저장소 파일을 먼저 정리한다.
+    const { data: tickets } = await supabase
+      .from("item_tickets")
+      .select("storage_path")
+      .eq("item_id", req.params.itemId)
+      .eq("trip_id", trip.id);
+    if (tickets && tickets.length) {
+      await supabase.storage.from(TICKET_BUCKET).remove(tickets.map((t) => t.storage_path));
+    }
 
     const { error } = await supabase
       .from("itinerary_items")

@@ -20,7 +20,11 @@ const A = {
   mapRenderers: [],
   selectedItemId: null,
   focusItemId: null, // 일정 화면에서 번호를 눌러 지도에 강조 중인 항목
-  mapMarkerById: new Map(), // 항목 id → { marker, item, orderNum }
+  mapMarkerById: new Map(), // 항목 id → { marker, item, orderNum, baseIcon, hidden }
+  focusLines: [], // 강조 중인 항목의 들어오는·나가는 구간
+  routeLegs: new Map(), // "좌표|좌표" → 그 구간의 경로 좌표들
+  expandedItems: new Set(), // 상세를 펼친 일정 카드
+  listFilter: "all", // 일정 목록 필터: all | ours | ai | need
   weatherByDate: null, // { 'YYYY-MM-DD': {code,tmax,tmin} }
   weatherExpanded: false, // 일별 날씨 박스 클릭 시 시간별 펼침 여부
   hourlyCache: {}, // { 'date_lat_lng': [{time,temp,code,pop}] }
@@ -161,6 +165,8 @@ function enterApp() {
   bindResizeHandle();
   el("inviteBtn").addEventListener("click", openInviteSheet);
   el("settingsBtn").addEventListener("click", openSettingsSheet);
+  document.addEventListener("click", onTicketButtonClick);
+  saveTicketsForOffline();
   showScreen("edit");
   computeSunsets();
   if (!READ_ONLY) {
@@ -343,6 +349,7 @@ async function refreshState() {
   A.tripState = await apiFetch(STATE_PATH);
   applyQueue(A.tripState);
   _lastSig = stateSignature(A.tripState);
+  saveTicketsForOffline();
   resetPollBackoff(); // 방금 내가 편집했으니 한동안 자주 확인해 동행자 반응을 빨리 반영
 }
 
@@ -366,7 +373,7 @@ function stateSignature(s) {
     return JSON.stringify({
       t: s.trip,
       p: (s.participants || []).map((x) => [x.id, x.name, x.color]),
-      i: (s.items || []).map((x) => [x.id, x.day_index, x.sort_order, x.place_name, x.category, x.start_time, x.duration_minutes, x.notes, x.status, x.rating, (x.checkins || []).length, x.booking_status, x.booking_info, x.hours ? x.hours.at : null]),
+      i: (s.items || []).map((x) => [x.id, x.day_index, x.sort_order, x.place_name, x.category, x.start_time, x.duration_minutes, x.notes, x.status, x.rating, (x.checkins || []).length, x.booking_status, x.booking_info, x.hours ? x.hours.at : null, (x.tickets || []).map((t) => t.id).join()]),
       e: (s.expenses || []).map((x) => [x.id, x.title, x.amount, x.category, x.spent_on]),
       c: (s.candidates || []).map((x) => [x.id, x.place_name, x.category, x.notes, x.lat, x.lng]),
       k: (s.checklist || []).map((x) => [x.id, x.section, x.title, x.note, x.done, x.done_by])
@@ -494,6 +501,8 @@ function clearMapOverlays() {
   A.mapMarkers.forEach((m) => m.setMap(null));
   A.mapMarkers = [];
   A.mapMarkerById.clear();
+  clearFocusLines();
+  A.routeLegs.clear();
   A.mapRenderers.forEach((r) => r.setMap(null));
   A.mapRenderers = [];
 }
@@ -566,9 +575,37 @@ function placeMarkers(items, opts = {}) {
     });
     if (opts.onClick) marker.addListener("click", () => opts.onClick(item));
     A.mapMarkers.push(marker);
-    A.mapMarkerById.set(item.id, { marker, item, orderNum: idx + 1 });
+    A.mapMarkerById.set(item.id, { marker, item, orderNum: idx + 1, baseIcon: marker.getIcon(), hidden: false });
   });
+  if (opts.groupSamePlace) groupSamePlaceMarkers();
   return { bounds, any };
+}
+
+// 숙소처럼 같은 위치의 일정은 핀이 완전히 겹쳐 아래 번호가 보이지 않는다. 핀 하나에 "1·10"처럼 묶어 보여 준다.
+function groupSamePlaceMarkers() {
+  const groups = new Map();
+  A.mapMarkerById.forEach((entry) => {
+    const key = entry.item.lat.toFixed(4) + "," + entry.item.lng.toFixed(4);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(entry);
+  });
+  groups.forEach((entries) => {
+    if (entries.length < 2) return;
+    const nums = entries.map((e) => e.orderNum);
+    const text = nums.slice(0, 2).join("·") + (nums.length > 2 ? "+" : "");
+    const width = 16 + text.length * 7;
+    const color = dayColor(entries[0].item.day_index).base;
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="26" viewBox="0 0 ${width} 26"><rect x="1.25" y="1.25" width="${width - 2.5}" height="23.5" rx="11.75" fill="#fff" stroke="${color}" stroke-width="2.5"/><text x="${width / 2}" y="17" text-anchor="middle" font-family="Arial,sans-serif" font-size="10.5" font-weight="800" fill="${color}">${text}</text></svg>`;
+    const icon = {
+      url: "data:image/svg+xml;charset=UTF-8," + encodeURIComponent(svg),
+      scaledSize: new google.maps.Size(width, 26),
+      anchor: new google.maps.Point(width / 2, 13)
+    };
+    entries.forEach((entry, i) => {
+      if (i === 0) { entry.baseIcon = icon; entry.marker.setIcon(icon); }
+      else { entry.hidden = true; entry.marker.setVisible(false); }
+    });
+  });
 }
 
 // ---- 일정 목록 번호 ↔ 지도 핀 연결 ----
@@ -576,13 +613,17 @@ function placeMarkers(items, opts = {}) {
 const FOCUS_ZOOM = 15;
 function setMarkerLook(entry, focused) {
   const { marker, item, orderNum } = entry;
-  const size = focused ? 44 : 30;
-  const auto = item.category === "stay" || item.category === "move";
-  const url = focused && !auto
-    ? pinIconUrl({ color: dayColor(item.day_index).base, text: String(orderNum), shape: "visited" })
-    : iconForItem(item, orderNum);
-  marker.setIcon({ url, scaledSize: new google.maps.Size(size, size), anchor: new google.maps.Point(size / 2, size / 2) });
-  marker.setZIndex(focused ? google.maps.Marker.MAX_ZINDEX + 1 : undefined);
+  if (focused) {
+    const auto = item.category === "stay" || item.category === "move";
+    const url = auto ? iconForItem(item, orderNum) : pinIconUrl({ color: dayColor(item.day_index).base, text: String(orderNum), shape: "visited" });
+    marker.setIcon({ url, scaledSize: new google.maps.Size(44, 44), anchor: new google.maps.Point(22, 22) });
+    marker.setVisible(true);
+    marker.setZIndex(google.maps.Marker.MAX_ZINDEX + 1);
+  } else {
+    marker.setIcon(entry.baseIcon);
+    marker.setVisible(!entry.hidden);
+    marker.setZIndex(undefined);
+  }
 }
 // 카드·핀 강조만 맞춘다. 지도 시점은 호출하는 쪽에서 정한다.
 function applyItemFocus(id) {
@@ -595,6 +636,58 @@ function applyItemFocus(id) {
   if (id) document.getElementById("card-" + id)?.classList.add("item-focused");
   const fitBtn = document.getElementById("mapFitBtn");
   if (fitBtn) fitBtn.hidden = !id;
+  updateMapStepper();
+  drawFocusLegs();
+}
+// 고른 지점으로 들어오는 구간(진한 회색)과 다음으로 나가는 구간(그날 색, 화살표)을 굵게 그린다.
+function clearFocusLines() {
+  A.focusLines.forEach((l) => l.setMap(null));
+  A.focusLines = [];
+}
+function legKey(a, b) {
+  return `${a.lat.toFixed(5)},${a.lng.toFixed(5)}|${b.lat.toFixed(5)},${b.lng.toFixed(5)}`;
+}
+function drawFocusLegs() {
+  clearFocusLines();
+  const entries = [...A.mapMarkerById.values()];
+  const i = entries.findIndex((e) => e.item.id === A.focusItemId);
+  if (i < 0) return;
+  const pathBetween = (a, b) => A.routeLegs.get(legKey(a, b)) || [{ lat: a.lat, lng: a.lng }, { lat: b.lat, lng: b.lng }];
+  const color = dayColor(entries[i].item.day_index).base;
+  const addLine = (from, to, options) => {
+    if (haversineKm(from, to) < 0.01) return;
+    A.focusLines.push(new google.maps.Polyline({ path: pathBetween(from, to), map: A.map, zIndex: 50, ...options }));
+  };
+  if (i > 0) addLine(entries[i - 1].item, entries[i].item, { strokeColor: "#2B2B33", strokeOpacity: 0.65, strokeWeight: 6 });
+  if (i < entries.length - 1) {
+    addLine(entries[i].item, entries[i + 1].item, {
+      strokeColor: color, strokeOpacity: 1, strokeWeight: 8,
+      icons: [{ icon: { path: google.maps.SymbolPath.FORWARD_CLOSED_ARROW, scale: 2.4, fillColor: "#fff", fillOpacity: 1, strokeColor: "#fff" }, offset: "12%", repeat: "90px" }]
+    });
+  }
+}
+function updateMapStepper() {
+  const box = document.getElementById("mapStepper");
+  if (!box) return;
+  const entries = [...A.mapMarkerById.values()];
+  const i = entries.findIndex((e) => e.item.id === A.focusItemId);
+  box.hidden = i < 0;
+  if (i < 0) return;
+  el("mapStepLabel").textContent = `${entries[i].orderNum}번 · ${i + 1}/${entries.length}`;
+  el("mapPrevBtn").disabled = i === 0;
+  el("mapNextBtn").disabled = i === entries.length - 1;
+}
+function stepMapFocus(delta) {
+  const entries = [...A.mapMarkerById.values()];
+  const next = entries[entries.findIndex((e) => e.item.id === A.focusItemId) + delta];
+  if (!next) return;
+  focusAndPan(next.item);
+  document.getElementById("card-" + next.item.id)?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+}
+function focusAndPan(item) {
+  applyItemFocus(item.id);
+  A.map.panTo({ lat: item.lat, lng: item.lng });
+  if ((A.map.getZoom() || 0) < FOCUS_ZOOM) A.map.setZoom(FOCUS_ZOOM);
 }
 function fitToDayMarkers() {
   const bounds = new google.maps.LatLngBounds();
@@ -610,9 +703,7 @@ function onItemNumberTap(item) {
   if (A.focusItemId === item.id) { clearItemFocus(); return; }
   if (item.lat == null || item.lng == null) { showToast("이 일정은 위치 정보가 없어요. ⋯ → 수정하기에서 장소를 골라주세요."); return; }
   if (!A.mapMarkerById.has(item.id)) { showToast("출발 공항은 동선과 멀리 떨어져 있어 지도에 표시하지 않아요."); return; }
-  applyItemFocus(item.id);
-  A.map.panTo({ lat: item.lat, lng: item.lng });
-  if ((A.map.getZoom() || 0) < FOCUS_ZOOM) A.map.setZoom(FOCUS_ZOOM);
+  focusAndPan(item);
 }
 // Directions API는 한 요청이 담을 수 있는 지점 수에 한도가 있다(경유지 23 + 출발/도착 = 25지점).
 // 일정이 많은 날은 이 한도를 넘겨 요청이 통째로 실패하고 하루 경로 전체가 직선으로 떨어졌다.
@@ -634,14 +725,21 @@ function chunkRoutePoints(pts) {
 const _routeCache = new Map();
 const ROUTE_CACHE_MAX = 60;
 function routeCacheKey(pts) {
-  return pts.map((p) => p.lat.toFixed(5) + "," + p.lng.toFixed(5)).join(";");
+  return pts.map((p) => p.lat.toFixed(5) + "," + p.lng.toFixed(5) + (isRailItem(p) ? "r" : "")).join(";");
 }
 
 // 직선거리 1.5km(도보 약 20분) 미만 구간은 도보로 그린다. 예전엔 전부 DRIVING이라 그라나다 구시가지처럼
 // 걸어 다니는 동선이 일방통행·순환도로를 따라 크게 돌아가게 그려졌다.
 const WALK_MAX_KM = 1.5;
+const RAIL_MIN_KM = 20;
+function isRailItem(item) {
+  return item.category === "transit" && /renfe|\bave\b|avant|alvia|열차/i.test(item.place_name || "");
+}
 function legMode(a, b) {
-  return haversineKm(a, b) < WALK_MAX_KM ? "WALKING" : "DRIVING";
+  const km = haversineKm(a, b);
+  // 열차는 도로로 그리면 실제와 다르므로 Directions 없이 긴 점선 직선으로 그린다.
+  if (km >= RAIL_MIN_KM && (isRailItem(a) || isRailItem(b))) return "RAIL";
+  return km < WALK_MAX_KM ? "WALKING" : "DRIVING";
 }
 // 연속 구간을 같은 이동수단끼리 묶는다: [{ mode, pts:[...] }]. 묶음 경계 지점은 양쪽에 다 들어가 선이 이어진다.
 function splitRouteRuns(pts) {
@@ -665,10 +763,12 @@ function renderRouteResults(segments, color, opts) {
   });
   segments.forEach((seg) => {
     const walking = seg.mode === "WALKING";
+    rememberRouteLegs(seg);
     if (!seg.result) {
+      const dashed = { strokeOpacity: 0, icons: [{ icon: { path: "M 0,-1 0,1", strokeOpacity: opacity, strokeColor: color, strokeWeight: 3.5, scale: 3 }, offset: "0", repeat: "16px" }] };
       const line = new google.maps.Polyline({
         path: seg.path, strokeColor: color, strokeWeight: 3, strokeOpacity: opacity * 0.9, map: A.map,
-        ...(walking ? dotted(2) : {})
+        ...(walking ? dotted(2) : seg.mode === "RAIL" ? dashed : {})
       });
       A.mapRenderers.push(line);
       return;
@@ -696,6 +796,14 @@ function renderRouteResults(segments, color, opts) {
       });
     }
   });
+  drawFocusLegs();
+}
+function rememberRouteLegs(seg) {
+  for (let i = 0; i < seg.path.length - 1; i++) {
+    const a = seg.path[i], b = seg.path[i + 1];
+    const leg = seg.result?.routes?.[0]?.legs?.[i];
+    A.routeLegs.set(legKey(a, b), leg ? leg.steps.flatMap((st) => st.path) : [a, b]);
+  }
 }
 
 async function drawRoute(items, color, opts = {}) {
@@ -716,6 +824,7 @@ async function drawRoute(items, color, opts = {}) {
   let anyFailed = false;
   const segments = await Promise.all(jobs.map(async ({ mode, chunk }) => {
     const path = chunk.map((p) => ({ lat: p.lat, lng: p.lng }));
+    if (mode === "RAIL") return { mode, result: null, path };
     try {
       const result = await ds.route({
         origin: path[0],
@@ -742,9 +851,16 @@ async function drawRoute(items, color, opts = {}) {
 }
 
 // ---------------- 일정 편집 화면 ----------------
+setInterval(() => {
+  if (A.screen === "today" && A.tripState && !el("sheetRoot").children.length) renderTodayScreen();
+}, 60 * 1000);
+
 function bindEditScreen() {
   el("goMapFullBtn").addEventListener("click", () => showScreen("map"));
   el("mapFitBtn").addEventListener("click", () => clearItemFocus());
+  el("mapPrevBtn").addEventListener("click", () => stepMapFocus(-1));
+  el("mapNextBtn").addEventListener("click", () => stepMapFocus(1));
+  el("overviewBtn").addEventListener("click", openDayOverview);
   el("addItemBtn").addEventListener("click", () => openPlaceFormSheet({ mode: "add", dayIndex: A.activeDay }));
   el("aiEditBtn").addEventListener("click", openAiEditSheet);
   el("sortTimeBtn").addEventListener("click", sortDayByTime);
@@ -818,6 +934,189 @@ function showDayListFromTop() {
   if (window.scrollY > target) window.scrollTo(0, target);
 }
 
+// ---- 티켓·바우처 ----
+// 해외에서 데이터가 끊겨도 열 수 있게 받아 둔 파일을 Cache Storage에 보관한다(서비스 워커 캐시와 별개).
+const TICKET_CACHE = "tf-tickets-v1";
+function ticketPath(id) {
+  return `/api/trips/${TRIP_CODE}/tickets/${id}/file`;
+}
+function ticketsHtml(item) {
+  const list = item.tickets || [];
+  if (!list.length || READ_ONLY) return "";
+  return `<div class="item-tickets">${list.map((t) => `<button type="button" class="ticket-btn" data-ticket="${t.id}">📎 ${escapeHtml(t.file_name)}</button>`).join("")}</div>`;
+}
+function findTicket(id) {
+  for (const item of A.tripState.items) {
+    const t = (item.tickets || []).find((x) => x.id === id);
+    if (t) return t;
+  }
+  return null;
+}
+async function fetchTicketResponse(id) {
+  const url = window.API_BASE_URL + ticketPath(id);
+  const cache = "caches" in window ? await caches.open(TICKET_CACHE) : null;
+  const hit = cache && await cache.match(url);
+  if (hit) return hit;
+  const res = await fetch(url);
+  if (!res.ok) throw new Error("파일을 불러오지 못했어요.");
+  if (cache) await cache.put(url, res.clone());
+  return res;
+}
+let _ticketSaveRunning = false;
+async function saveTicketsForOffline() {
+  if (READ_ONLY || _ticketSaveRunning || !A.tripState || !navigator.onLine) return;
+  _ticketSaveRunning = true;
+  try {
+    for (const item of A.tripState.items) {
+      for (const t of item.tickets || []) await fetchTicketResponse(t.id).catch(() => {});
+    }
+  } finally {
+    _ticketSaveRunning = false;
+  }
+}
+function onTicketButtonClick(e) {
+  const btn = e.target.closest(".ticket-btn");
+  if (!btn) return;
+  e.stopPropagation();
+  openTicket(btn.dataset.ticket);
+}
+async function openTicket(id) {
+  const ticket = findTicket(id);
+  if (!ticket) return;
+  try {
+    const blob = await (await fetchTicketResponse(id)).blob();
+    const url = URL.createObjectURL(blob);
+    const isPdf = ticket.mime === "application/pdf";
+    openSheet(`
+      <div class="sheet-grab"></div>
+      <div class="sheet-title">${escapeHtml(ticket.file_name)}</div>
+      <div class="ticket-view">${isPdf ? `<iframe src="${url}" title="${escapeHtml(ticket.file_name)}"></iframe>` : `<img src="${url}" alt="${escapeHtml(ticket.file_name)}">`}</div>
+      <a class="btn btn-outline ticket-open" href="${url}" target="_blank" rel="noopener" download="${escapeHtml(ticket.file_name)}">전체 화면으로 열기 · 저장</a>
+    `, { className: "sheet-ticket" });
+  } catch (_) {
+    showToast("파일을 불러오지 못했어요. 인터넷 연결을 확인해 주세요.");
+  }
+}
+function readFileBase64(file) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result).split(",")[1] || "");
+    r.onerror = reject;
+    r.readAsDataURL(file);
+  });
+}
+async function uploadTicket(item, file, input) {
+  if (!file) return;
+  if (file.size > 10 * 1024 * 1024) { showToast("파일은 10MB까지 올릴 수 있어요."); input.value = ""; return; }
+  const label = input.closest("label");
+  if (label) label.firstChild.textContent = "올리는 중…";
+  try {
+    const data = await readFileBase64(file);
+    await apiFetch(`/api/trips/${TRIP_CODE}/items/${item.id}/tickets`, { method: "POST", body: JSON.stringify({ file_name: file.name, mime: file.type, data }) });
+    await refreshState();
+    closeSheet();
+    renderCurrentScreen();
+    showToast("티켓을 올렸어요. 카드를 펼치면 열 수 있어요.");
+  } catch (err) {
+    showToast(err.message);
+    if (label) label.firstChild.textContent = "📎 티켓·바우처 올리기 (PDF, 이미지)";
+    input.value = "";
+  }
+}
+async function deleteTicket(item, id) {
+  if (!confirm("이 티켓 파일을 삭제할까요?")) return;
+  try {
+    await apiFetch(`/api/trips/${TRIP_CODE}/tickets/${id}`, { method: "DELETE" });
+    if ("caches" in window) (await caches.open(TICKET_CACHE)).delete(window.API_BASE_URL + ticketPath(id));
+    await refreshState();
+    closeSheet();
+    renderCurrentScreen();
+    showToast("티켓을 삭제했어요.");
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+// ---- 목록 필터 ----
+const LIST_FILTERS = [["all", "전체"], ["ours", "우리 일정"], ["ai", "AI 추천"], ["need", "예약 필요"]];
+function matchesListFilter(item) {
+  const auto = item.category === "stay" || item.category === "move";
+  if (A.listFilter === "ours") return auto || !item.is_ai;
+  if (A.listFilter === "ai") return !auto && !!item.is_ai;
+  if (A.listFilter === "need") return item.booking_status === "needed";
+  return true;
+}
+function renderListFilters() {
+  const box = el("listFilters");
+  box.innerHTML = "";
+  LIST_FILTERS.forEach(([id, label]) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "list-filter" + (A.listFilter === id ? " active" : "");
+    b.textContent = label;
+    b.setAttribute("aria-pressed", String(A.listFilter === id));
+    b.addEventListener("click", () => { A.listFilter = id; renderEditScreen(); });
+    box.appendChild(b);
+  });
+}
+
+// ---- 일정 충돌 ----
+// 앞 일정이 끝나기 전에 다음 일정이 시작하면 겹친 분을 돌려준다. 투어 안의 입장처럼 앞 일정 안에 완전히
+// 들어가는 항목은 의도한 일정이라 제외하고, 5분 미만은 여유 범위로 본다.
+function hhmmToMin(t) {
+  const [h, m] = String(t).split(":").map(Number);
+  return h * 60 + m;
+}
+function findTimeConflicts(items) {
+  const timed = items.filter((i) => i.start_time && i.category !== "stay");
+  const out = new Map();
+  for (let i = 1; i < timed.length; i++) {
+    const prev = timed[i - 1], cur = timed[i];
+    if (!prev.duration_minutes) continue;
+    const prevEnd = hhmmToMin(prev.start_time) + prev.duration_minutes;
+    const curStart = hhmmToMin(cur.start_time);
+    const curEnd = curStart + (cur.duration_minutes || 0);
+    const overlap = prevEnd - curStart;
+    if (overlap >= 5 && !(cur.duration_minutes && curEnd <= prevEnd)) out.set(cur.id, overlap);
+  }
+  return out;
+}
+
+// ---- 전체 일정 한눈에 보기 ----
+function openDayOverview() {
+  const lastDay = daysCount();
+  const rows = [];
+  for (let d = 1; d <= lastDay; d++) {
+    const dc = dayColor(d);
+    const items = itemsForDay(d);
+    const normal = items.filter((i) => i.category !== "stay" && i.category !== "move");
+    const stay = items.find((i) => i.category === "stay" && i.sort_order > 0);
+    const booked = normal.filter((i) => i.booking_status === "booked");
+    const need = normal.filter((i) => i.booking_status === "needed").length;
+    const conflicts = findTimeConflicts(items).size;
+    const shortName = (n) => n.replace(/\s*\(.*$/, "");
+    rows.push(`
+      <button type="button" class="overview-day" data-day="${d}" style="--day-color:${dc.base}">
+        <span class="overview-head"><b>Day ${d}</b> ${fmtDate(dayDate(d))}${dayLabel(d) ? ` · ${escapeHtml(dayLabel(d))}` : ""}</span>
+        <span class="overview-line">🏨 ${stay ? escapeHtml(stay.place_name.split(" · ")[0]) : d === lastDay ? "귀국" : '<em>숙소 미정</em>'}</span>
+        ${booked.length ? `<span class="overview-line">✅ ${booked.map((b) => escapeHtml(shortName(b.place_name))).join(" / ")}</span>` : ""}
+        <span class="overview-meta">일정 ${normal.length}개${need ? ` · <em>예약 필요 ${need}</em>` : ""}${conflicts ? ` · <em>시간 겹침 ${conflicts}</em>` : ""}</span>
+      </button>`);
+  }
+  const sheet = openSheet(`
+    <div class="sheet-grab"></div>
+    <div class="sheet-title">전체 일정</div>
+    <div class="sheet-desc">날짜를 누르면 그날 일정으로 이동해요.</div>
+    <div class="overview-list">${rows.join("")}</div>
+  `);
+  sheet.querySelectorAll(".overview-day").forEach((b) => b.addEventListener("click", () => {
+    closeSheet();
+    A.activeDay = Number(b.dataset.day);
+    showScreen("edit");
+    window.scrollTo(0, 0);
+  }));
+}
+
 function renderEditScreen() {
   applyMapBoxHeight();
   attachMapTo(el("editMapBox"));
@@ -841,16 +1140,22 @@ function renderEditScreen() {
   const items = itemsForDay(A.activeDay);
   const list = el("itemList");
   list.innerHTML = "";
+  renderListFilters();
+  // 필터 중에는 일부 카드만 보이므로 순서 변경을 막는다(보이는 카드만 저장되면 순서가 꼬인다).
+  list.classList.toggle("filtered", A.listFilter !== "all");
   if (items.length === 0) {
     list.innerHTML = '<div class="empty-state">아직 등록된 장소가 없어요.<br>아래 버튼으로 장소를 추가해보세요.</div>';
   } else {
-    items.forEach((item, idx) => list.appendChild(renderItemCard(item, idx + 1)));
+    const conflicts = findTimeConflicts(items);
+    const shown = items.map((item, idx) => ({ item, num: idx + 1 })).filter(({ item }) => matchesListFilter(item));
+    shown.forEach(({ item, num }) => list.appendChild(renderItemCard(item, num, conflicts.get(item.id))));
+    if (!shown.length) list.innerHTML = '<div class="empty-state">이 날에는 해당하는 일정이 없어요.</div>';
     ensureHoursForDay(A.activeDay);
   }
 
   clearMapOverlays();
   if (mapsReady()) {
-    const { bounds, any } = placeMarkers(items, { onClick: (it) => {
+    const { bounds, any } = placeMarkers(items, { groupSamePlace: true, onClick: (it) => {
       applyItemFocus(it.id);
       document.getElementById("card-" + it.id)?.scrollIntoView({ block: "start", behavior: "smooth" });
     } });
@@ -876,7 +1181,10 @@ function renderDayTabs(container, activeDay, onPick) {
     btn.style.background = d === activeDay ? dc.base : "#fff";
     const label = dayLabel(d);
     const md = dayDate(d).slice(5).split("-").map(Number).join("/");
-    btn.innerHTML = `<span class="dot" style="background:${d === activeDay ? "#fff" : dc.base}"></span>Day ${d} · ${md}${label ? ` <b class="day-tab-label">${escapeHtml(label)}</b>` : ""}`;
+    // 13일 여행이면 탭이 길어 한 화면에 2개만 보였다. 선택한 날만 날짜까지 보이고 나머지는 짧게 줄인다.
+    btn.innerHTML = d === activeDay
+      ? `<span class="dot" style="background:#fff"></span>Day ${d} · ${md}${label ? ` <b class="day-tab-label">${escapeHtml(label)}</b>` : ""}`
+      : `<span class="dot" style="background:${dc.base}"></span>Day ${d}${label ? ` <b class="day-tab-label short">${escapeHtml(label)}</b>` : ""}`;
     if (d === activeDay && !READ_ONLY) btn.title = "한 번 더 누르면 이 날의 이름(도시 등)을 정할 수 있어요";
     btn.addEventListener("click", () => (d === activeDay && !READ_ONLY ? openDayLabelSheet(d) : onPick(d)));
     container.appendChild(btn);
@@ -900,7 +1208,18 @@ function itemBadge(item) {
   return '<span class="badge badge-ours">우리 일정</span>';
 }
 
-function renderItemCard(item, orderNum) {
+// 교통 일정은 수단이 보이도록 아이콘을 구분한다.
+function itemEmoji(item) {
+  const cat = CATEGORIES[item.category] || CATEGORIES.tour;
+  if (item.category !== "transit") return cat.emoji;
+  const name = item.place_name || "";
+  if (isRailItem(item)) return "🚆";
+  if (/드라이브|렌터카/.test(name)) return "🚗";
+  if (/도보/.test(name)) return "🚶";
+  return cat.emoji;
+}
+
+function renderItemCard(item, orderNum, conflictMin) {
   const dc = dayColor(item.day_index);
   const cat = CATEGORIES[item.category] || CATEGORIES.tour;
   // 숙소(stay)·항공편(move)은 여행 설정이 sort_order를 고정값(-1000/-900/500/1000)으로 관리하는
@@ -915,9 +1234,12 @@ function renderItemCard(item, orderNum) {
   const metaParts = [fmtTime(item.start_time), fmtDuration(item.duration_minutes), cat.label].filter(Boolean);
   const skipped = item.status === "skipped";
   const memoHtml = item.notes && item.notes.trim() ? `<div class="item-memo">📝 ${escapeHtml(item.notes.trim())}</div>` : "";
+  const detailsHtml = bookingInfoHtml(item) + ticketsHtml(item) + memoHtml;
+  if (detailsHtml) card.classList.add("has-details");
+  if (A.expandedItems.has(item.id)) card.classList.add("expanded");
   card.innerHTML = `
     <div class="handle">⠿</div>
-    <div class="icon-tile" style="background:${dc.tint}">${cat.emoji}</div>
+    <div class="icon-tile" style="background:${dc.tint}">${itemEmoji(item)}</div>
     <div class="body">
       <div class="name-row">
         <span class="pname" style="${skipped ? "text-decoration:line-through;color:var(--text-placeholder)" : ""}">${escapeHtml(item.place_name)}</span>
@@ -926,10 +1248,10 @@ function renderItemCard(item, orderNum) {
         ${item.lat == null && !autoManaged ? '<span class="badge badge-nopin" title="⋯ → 수정하기에서 검색 목록으로 골라주세요">📍 위치 없음</span>' : ""}
         ${bookingBadgeHtml(item)}
         ${hoursBadgeHtml(item)}
+        ${conflictMin ? `<span class="badge badge-conflict">⏱ 앞 일정과 ${conflictMin}분 겹침</span>` : ""}
       </div>
-      <div class="meta">${metaParts.join(" · ") || "시간 미정"}</div>
-      ${bookingInfoHtml(item)}
-      ${memoHtml}
+      <div class="meta">${metaParts.join(" · ") || "시간 미정"}${detailsHtml ? '<span class="more-caret" aria-hidden="true"></span>' : ""}</div>
+      ${detailsHtml ? `<div class="item-details">${detailsHtml}</div>` : ""}
     </div>
     <button type="button" class="num" style="border-color:${dc.base};color:${dc.base}" aria-label="${orderNum}번 ${escapeHtml(item.place_name)} 지도에서 보기">${orderNum}</button>
     <button type="button" class="item-more-btn" aria-label="일정 더보기">⋯</button>
@@ -942,6 +1264,20 @@ function renderItemCard(item, orderNum) {
     e.stopPropagation();
     onItemNumberTap(item);
   });
+  if (detailsHtml) {
+    const body = card.querySelector(".body");
+    body.setAttribute("role", "button");
+    body.setAttribute("tabindex", "0");
+    body.setAttribute("aria-expanded", String(card.classList.contains("expanded")));
+    const toggle = (e) => {
+      if (e.target.closest("a, button")) return;
+      const open = card.classList.toggle("expanded");
+      body.setAttribute("aria-expanded", String(open));
+      if (open) A.expandedItems.add(item.id); else A.expandedItems.delete(item.id);
+    };
+    body.addEventListener("click", toggle);
+    body.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(e); } });
+  }
   if (!autoManaged) bindCardDrag(card);
   return card;
 }
@@ -1114,37 +1450,93 @@ function showMiniCard(item) {
 }
 
 // ---------------- 오늘 모드 ----------------
+function tripPhase() {
+  const t = A.tripState.trip;
+  const today = todayIso();
+  return today < t.start_date ? "before" : today > t.end_date ? "after" : "during";
+}
+function nowMinutes() {
+  const now = new Date();
+  return now.getHours() * 60 + now.getMinutes();
+}
+// 여행 중 지금 할 일: 아직 끝나지 않은 첫 일정. 시간을 넘겼어도 체크인 전이면 맨 앞에 남는다.
+function nextPlannedItem(items) {
+  const planned = items.filter((i) => i.status === "planned" && i.category !== "stay");
+  const nowMin = nowMinutes();
+  return planned.find((i) => !i.start_time || hhmmToMin(i.start_time) + (i.duration_minutes || 0) >= nowMin) || planned[planned.length - 1] || null;
+}
+function nowLabel(item) {
+  if (!item.start_time) return "시간 미정";
+  const diff = hhmmToMin(item.start_time) - nowMinutes();
+  const at = fmtTime(item.start_time);
+  if (diff > 90) return `${at} · ${Math.floor(diff / 60)}시간 ${diff % 60}분 뒤`;
+  if (diff > 0) return `${at} · ${diff}분 뒤`;
+  if (hhmmToMin(item.start_time) + (item.duration_minutes || 0) >= nowMinutes()) return `${at} · 지금 진행 중`;
+  return `${at} · 시간이 지났어요`;
+}
+function renderTodayHero(item, dc) {
+  const box = el("todayNow");
+  if (!item) {
+    box.innerHTML = '<div class="now-card now-done">오늘 일정을 모두 마쳤어요. 수고하셨어요!</div>';
+    return;
+  }
+  box.innerHTML = `
+    <div class="now-card" style="--day-color:${dc.base}">
+      <div class="now-label">${escapeHtml(nowLabel(item))}</div>
+      <div class="now-name">${itemEmoji(item)} ${escapeHtml(item.place_name)}</div>
+      ${bookingInfoHtml(item)}
+      ${ticketsHtml(item)}
+      <div class="now-actions">
+        ${navLinkHtml(item, "now-nav")}
+        ${READ_ONLY ? "" : '<button type="button" class="now-checkin">체크인 ✓</button>'}
+      </div>
+    </div>`;
+  box.querySelector(".now-checkin")?.addEventListener("click", () => setStatus(item.id, "visited"));
+}
+
 function renderTodayScreen() {
+  const phase = tripPhase();
   const dayIndex = currentDayIndex();
   const dc = dayColor(dayIndex);
   const items = itemsForDay(dayIndex).sort((a, b) => (a.start_time || "99:99").localeCompare(b.start_time || "99:99") || a.sort_order - b.sort_order);
   const total = items.length;
   const done = items.filter((i) => i.status === "visited").length;
+  const date = dayDate(dayIndex);
+  const wToday = A.weatherByDate && A.weatherByDate[date];
+  const extras = `${wToday ? " · " + weatherLabel(wToday) : ""}${A.sunByDate[date] ? " · 🌇 " + A.sunByDate[date] : ""}`;
 
-  el("todayTitle").textContent = `오늘 · Day ${dayIndex}`;
-  const weekday = ["일", "월", "화", "수", "목", "금", "토"][new Date().getDay()];
-  const now = new Date();
-  const wToday = A.weatherByDate && A.weatherByDate[dayDate(dayIndex)];
-  el("todaySub").textContent = `${dayDate(dayIndex).slice(5).replace("-", ".")} (${weekday}) · 지금 ${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}${wToday ? " · " + weatherLabel(wToday) : ""}${A.sunByDate[dayDate(dayIndex)] ? " · 🌇 " + A.sunByDate[dayDate(dayIndex)] : ""}`;
+  if (phase === "before") {
+    const left = Math.round((new Date(A.tripState.trip.start_date) - new Date(todayIso())) / 86400000);
+    el("todayTitle").textContent = `출발까지 D-${left}`;
+    el("todaySub").textContent = `첫날 미리보기 · ${fmtDate(date)}${extras}`;
+  } else if (phase === "after") {
+    el("todayTitle").textContent = "여행이 끝났어요";
+    el("todaySub").textContent = `마지막 날 · ${fmtDate(date)} · 회고 탭에서 기록을 남겨 보세요`;
+  } else {
+    const now = new Date();
+    el("todayTitle").textContent = `오늘 · Day ${dayIndex}`;
+    el("todaySub").textContent = `${fmtDate(date)} · 지금 ${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}${extras}`;
+  }
+  document.querySelector(".today-progress").style.display = phase === "during" ? "" : "none";
   el("todayFill").style.width = total ? `${Math.round((done / total) * 100)}%` : "0%";
   el("todayFill").style.background = dc.base;
   el("todayCount").textContent = `${done}/${total} 방문`;
 
-  const nowHHMM = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
-  const planned = items.filter((i) => i.status === "planned");
-  let nextId = null;
-  const upcoming = planned.find((i) => !i.start_time || fmtTime(i.start_time) >= nowHHMM);
-  nextId = (upcoming || planned[0] || {}).id;
+  const nextItem = phase === "during" ? nextPlannedItem(items) : null;
+  if (phase === "during") renderTodayHero(nextItem, dc);
+  else el("todayNow").innerHTML = "";
 
   const wrap = el("timelineInner");
   wrap.innerHTML = '<div class="timeline-line"></div>';
   if (items.length === 0) {
     wrap.innerHTML += '<div class="empty-state">오늘 일정이 없어요.</div>';
   }
-  items.forEach((item) => wrap.appendChild(renderTimelineCard(item, dc, item.id === nextId)));
+  items.forEach((item) => wrap.appendChild(renderTimelineCard(item, dc, !!nextItem && item.id === nextItem.id, phase === "before")));
 
+  el("addNowBtn").parentElement.style.display = phase === "during" ? "" : "none";
   el("addNowBtn").onclick = () => openPlaceFormSheet({ mode: "add", dayIndex, added: true });
 }
+
 
 // 같은 날 이 일정 바로 앞의(좌표 있는) 일정. 길찾기 이동수단(도보/대중교통)을 거리로 고를 때 쓴다.
 function prevPlaceOf(item) {
@@ -1158,7 +1550,7 @@ function navLinkHtml(item, className, text = "🧭 길찾기") {
   return `<a class="${className}" href="${googleNavUrl(item, prevPlaceOf(item))}" target="_blank" rel="noopener">${text}</a>`;
 }
 
-function renderTimelineCard(item, dc, isNext) {
+function renderTimelineCard(item, dc, isNext, preview = false) {
   const cat = CATEGORIES[item.category] || CATEGORIES.tour;
   const wrap = document.createElement("div");
   wrap.style.position = "relative";
@@ -1186,7 +1578,7 @@ function renderTimelineCard(item, dc, isNext) {
     <div class="timeline-card" style="background:${cardBg};border:${cardBorder};opacity:${opacity};box-shadow:var(--shadow-card)">
       ${isNext && item.status === "planned" ? `<div class="next-pill" style="background:${dc.base}">▶ 다음 목적지</div>` : ""}
       <div style="display:flex;align-items:center;gap:10px">
-        <div class="icon-tile" style="background:${dc.tint}">${cat.emoji}</div>
+        <div class="icon-tile" style="background:${dc.tint}">${itemEmoji(item)}</div>
         <div class="body" style="flex:1;min-width:0">
           <div class="name-row">
             <span class="pname" style="${skipped ? "text-decoration:line-through;color:var(--text-placeholder)" : ""}">${escapeHtml(item.place_name)}</span>
@@ -1194,11 +1586,12 @@ function renderTimelineCard(item, dc, isNext) {
           </div>
           <div class="meta">${[fmtTime(item.start_time), fmtDuration(item.duration_minutes), cat.label].filter(Boolean).join(" · ") || "시간 미정"}</div>
           ${bookingInfoHtml(item)}
+          ${ticketsHtml(item)}
           ${item.notes && item.notes.trim() ? `<div class="item-memo">📝 ${escapeHtml(item.notes.trim())}</div>` : ""}
         </div>
         <div style="display:flex;flex-direction:column;align-items:flex-end;gap:4px">${stChipHtml}<span style="display:flex">${byAvatars}</span></div>
       </div>
-      ${item.status === "planned" ? `
+      ${item.status === "planned" && !preview ? `
         <div class="timeline-actions">
           <button class="checkin-btn" style="background:${dc.base};color:#fff">체크인 ✓</button>
           ${navLinkHtml(item, "nav-btn")}
@@ -1339,7 +1732,7 @@ async function ensureHoursForDay(day) {
     _lastSig = stateSignature(A.tripState);
     const card = document.getElementById("card-" + it.id);
     if (live && card && A.screen === "edit" && A.activeDay === day) {
-      card.replaceWith(renderItemCard(live, +card.querySelector(".num").textContent || 1));
+      card.replaceWith(renderItemCard(live, +card.querySelector(".num").textContent || 1, findTimeConflicts(itemsForDay(live.day_index)).get(live.id)));
     }
   }
 }
@@ -2135,6 +2528,8 @@ function openItemActionSheet(item) {
     <div class="sheet-desc">이 일정을 수정하거나 삭제할 수 있어요.</div>
     <div style="display:flex;flex-direction:column;gap:10px;margin-top:14px">
       ${navLinkHtml(item, "btn btn-outline nav-sheet-btn", "🧭 구글 지도로 길찾기")}
+      <label class="btn btn-outline ticket-add" style="padding:14px;font-size:13px;text-align:center;cursor:pointer">📎 티켓·바우처 올리기 (PDF, 이미지)<input type="file" id="itemTicketInput" accept="application/pdf,image/png,image/jpeg,image/webp" hidden></label>
+      ${(item.tickets || []).map((t) => `<div class="ticket-row"><button type="button" class="ticket-btn" data-ticket="${t.id}">📎 ${escapeHtml(t.file_name)}</button><button type="button" class="ticket-del" data-del="${t.id}" aria-label="${escapeHtml(t.file_name)} 삭제">🗑</button></div>`).join("")}
       ${item.category !== "transit" ? '<button type="button" class="btn btn-outline" id="itemActionHours" style="padding:14px;font-size:13px">🕒 영업시간 확인</button><div id="itemHoursBox" style="display:none"></div>' : ""}
       <button type="button" class="btn btn-outline" id="itemActionEdit" style="padding:14px;font-size:13px">✎ 수정하기</button>
       <button type="button" class="btn btn-outline" id="itemActionToCandidate" style="padding:14px;font-size:13px;color:#6a5cc9;border-color:#7C6FD6">⭐ 후보로 보내기</button>
@@ -2143,6 +2538,8 @@ function openItemActionSheet(item) {
   `);
   const hoursBtn = sheet.querySelector("#itemActionHours");
   if (hoursBtn) hoursBtn.addEventListener("click", () => showItemHours(item, hoursBtn, sheet.querySelector("#itemHoursBox")));
+  sheet.querySelector("#itemTicketInput").addEventListener("change", (e) => uploadTicket(item, e.target.files[0], e.target));
+  sheet.querySelectorAll(".ticket-del").forEach((b) => b.addEventListener("click", () => deleteTicket(item, b.dataset.del)));
   sheet.querySelector("#itemActionEdit").addEventListener("click", () => openPlaceFormSheet({ mode: "edit", item }));
   sheet.querySelector("#itemActionToCandidate").addEventListener("click", () => sendItemToCandidate(item));
   sheet.querySelector("#itemActionDelete").addEventListener("click", () => confirmDeleteItem(item));
@@ -3002,6 +3399,14 @@ function renderRetroItem(it, dc) {
 function renderRetroScreen() {
   const t = A.tripState.trip;
   const range = fmtRange(t.start_date, t.end_date);
+  if (tripPhase() === "before" && !A.tripState.items.some((i) => i.rating) && !t.retro_note) {
+    el("retroInner").innerHTML = `
+      <div class="retro-summary">
+        <div class="retro-trip-name">${escapeHtml(t.name)}</div>
+        <div class="sheet-desc" style="margin-top:8px">회고는 여행을 시작하면 열려요.<br>다녀온 곳에 별점을 남기고 지도로 돌아볼 수 있어요.</div>
+      </div>`;
+    return;
+  }
   const items = A.tripState.items.filter((i) => i.category !== "stay" && i.category !== "move");
   const visited = items.filter((i) => i.status === "visited");
   const rated = items.filter((i) => i.rating);

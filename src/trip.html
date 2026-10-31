@@ -40,10 +40,18 @@
         <div class="map-day-label" id="editMapLabel"></div>
         <button class="map-full-btn" id="goMapFullBtn">전체 지도 ↗</button>
         <button class="map-full-btn map-fit-btn" id="mapFitBtn" hidden>전체 동선 보기</button>
+        <div class="map-stepper" id="mapStepper" hidden>
+          <button type="button" id="mapPrevBtn" aria-label="이전 일정">‹</button>
+          <span id="mapStepLabel"></span>
+          <button type="button" id="mapNextBtn" aria-label="다음 일정">›</button>
+        </div>
       </div>
       <div class="resize-handle" id="resizeHandle"><div class="grip"></div></div>
       <div class="day-tabs" id="editDayTabs"></div>
+      <div class="list-filters" id="listFilters"></div>
       <div class="list-toolbar">
+        <span class="route-legend" aria-label="동선 표시: 실선은 차, 둥근 점선은 도보, 긴 점선은 열차"><i class="lg lg-car"></i>차 <i class="lg lg-walk"></i>도보 <i class="lg lg-rail"></i>열차</span>
+        <button class="mini-btn" id="overviewBtn">🗓 전체 일정</button>
         <button class="mini-btn" id="sortTimeBtn">🕒 시간순 정렬</button>
         <button class="mini-btn" id="candBtn">⭐ 후보</button>
       </div>
@@ -73,6 +81,7 @@
           <span style="font-size:11px;font-weight:700;color:#8B8578" id="todayCount"></span>
         </div>
       </div>
+      <div id="todayNow"></div>
       <div class="timeline" id="timelineWrap">
         <div class="timeline-inner" id="timelineInner"><div class="timeline-line"></div></div>
       </div>
