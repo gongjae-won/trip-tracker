@@ -174,11 +174,12 @@ a:hover { color: #2F5FB8; text-decoration: underline; }
 .map-fit-btn { top: 40px; color: var(--text-primary, #2b2a26); }
 .map-fit-btn[hidden] { display: none; }
 
-/* 앱은 페이지 전체가 스크롤된다. 긴 목록을 내려도 번호를 누른 지점을 볼 수 있게 지도와 손잡이를 위에 고정한다.
+/* 앱은 페이지 전체가 스크롤된다. 긴 목록을 내려도 번호를 누른 지점을 보고 다른 날로 바로 넘어갈 수 있게 지도·손잡이·Day 탭을 위에 고정한다.
    토스트(z-index 5)와 시트(20)가 위로 오도록 그보다 낮게 두고, 가장자리로 카드가 비치지 않게 그림자로 가린다. */
 #editMapBox { position: sticky; top: 0; z-index: 4; box-shadow: 0 0 0 10px var(--bg-mobile); }
 #resizeHandle { position: sticky; top: var(--edit-map-h, 46vh); z-index: 4; background: var(--bg-mobile); }
-.item-card { scroll-margin-top: calc(var(--edit-map-h, 46vh) + 24px); }
+#editDayTabs { position: sticky; top: calc(var(--edit-map-h, 46vh) + 16px); z-index: 4; background: var(--bg-mobile); }
+.item-card { scroll-margin-top: calc(var(--edit-map-h, 46vh) + 72px); }
 .resize-handle { height: 16px; display: flex; align-items: center; justify-content: center; cursor: row-resize; flex-shrink: 0; touch-action: none; }
 .resize-handle .grip { width: 44px; height: 5px; border-radius: var(--radius-pill); background: #DBD6C8; }
 

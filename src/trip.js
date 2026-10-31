@@ -810,6 +810,14 @@ function bindResizeHandle() {
   handle.addEventListener("pointercancel", endDrag);
 }
 
+// 목록을 내린 채 다른 날을 고르면 새 날의 목록이 첫 항목부터 보이게 한다. 지도와 Day 탭은 위에 고정돼 있다.
+function showDayListFromTop() {
+  const tabs = el("editDayTabs");
+  const stuckBottom = tabs.getBoundingClientRect().bottom;
+  const target = window.scrollY + tabs.nextElementSibling.getBoundingClientRect().top - stuckBottom;
+  if (window.scrollY > target) window.scrollTo(0, target);
+}
+
 function renderEditScreen() {
   applyMapBoxHeight();
   attachMapTo(el("editMapBox"));
@@ -828,7 +836,7 @@ function renderEditScreen() {
   }
   renderHourlyPanel();
 
-  renderDayTabs(el("editDayTabs"), A.activeDay, (d) => { A.activeDay = d; renderEditScreen(); });
+  renderDayTabs(el("editDayTabs"), A.activeDay, (d) => { A.activeDay = d; renderEditScreen(); showDayListFromTop(); });
 
   const items = itemsForDay(A.activeDay);
   const list = el("itemList");
@@ -858,6 +866,8 @@ function renderEditScreen() {
 }
 
 function renderDayTabs(container, activeDay, onPick) {
+  // 탭을 새로 그려도 가로 스크롤 위치를 유지하고, 선택한 날이 잘려 보이면 탭 줄만 움직여 보여 준다.
+  const prevLeft = container.scrollLeft;
   container.innerHTML = "";
   for (let d = 1; d <= daysCount(); d++) {
     const dc = dayColor(d);
@@ -870,6 +880,14 @@ function renderDayTabs(container, activeDay, onPick) {
     if (d === activeDay && !READ_ONLY) btn.title = "한 번 더 누르면 이 날의 이름(도시 등)을 정할 수 있어요";
     btn.addEventListener("click", () => (d === activeDay && !READ_ONLY ? openDayLabelSheet(d) : onPick(d)));
     container.appendChild(btn);
+  }
+  container.scrollLeft = prevLeft;
+  const active = container.querySelector(".day-tab.active");
+  if (active) {
+    const box = container.getBoundingClientRect();
+    const tab = active.getBoundingClientRect();
+    if (tab.left < box.left + 14) container.scrollLeft += tab.left - box.left - 14;
+    else if (tab.right > box.right - 14) container.scrollLeft += tab.right - box.right + 14;
   }
 }
 
