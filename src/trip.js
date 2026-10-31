@@ -19,6 +19,8 @@ const A = {
   candidateMarkers: [], // 후보 시트 열림 동안 지도에 오버레이되는 후보 마커
   mapRenderers: [],
   selectedItemId: null,
+  focusItemId: null, // 일정 화면에서 번호를 눌러 지도에 강조 중인 항목
+  mapMarkerById: new Map(), // 항목 id → { marker, item, orderNum }
   weatherByDate: null, // { 'YYYY-MM-DD': {code,tmax,tmin} }
   weatherExpanded: false, // 일별 날씨 박스 클릭 시 시간별 펼침 여부
   hourlyCache: {}, // { 'date_lat_lng': [{time,temp,code,pop}] }
@@ -491,6 +493,7 @@ function clearMapOverlays() {
   A.mapGen++;
   A.mapMarkers.forEach((m) => m.setMap(null));
   A.mapMarkers = [];
+  A.mapMarkerById.clear();
   A.mapRenderers.forEach((r) => r.setMap(null));
   A.mapRenderers = [];
 }
@@ -563,8 +566,53 @@ function placeMarkers(items, opts = {}) {
     });
     if (opts.onClick) marker.addListener("click", () => opts.onClick(item));
     A.mapMarkers.push(marker);
+    A.mapMarkerById.set(item.id, { marker, item, orderNum: idx + 1 });
   });
   return { bounds, any };
+}
+
+// ---- 일정 목록 번호 ↔ 지도 핀 연결 ----
+// 동선이 많은 날은 번호만으로 위치를 찾기 어렵고 같은 지점에 핀이 겹치기도 해서, 고른 핀을 크게 키워 맨 위로 올린다.
+const FOCUS_ZOOM = 15;
+function setMarkerLook(entry, focused) {
+  const { marker, item, orderNum } = entry;
+  const size = focused ? 44 : 30;
+  const auto = item.category === "stay" || item.category === "move";
+  const url = focused && !auto
+    ? pinIconUrl({ color: dayColor(item.day_index).base, text: String(orderNum), shape: "visited" })
+    : iconForItem(item, orderNum);
+  marker.setIcon({ url, scaledSize: new google.maps.Size(size, size), anchor: new google.maps.Point(size / 2, size / 2) });
+  marker.setZIndex(focused ? google.maps.Marker.MAX_ZINDEX + 1 : undefined);
+}
+// 카드·핀 강조만 맞춘다. 지도 시점은 호출하는 쪽에서 정한다.
+function applyItemFocus(id) {
+  const prev = A.mapMarkerById.get(A.focusItemId);
+  if (prev) setMarkerLook(prev, false);
+  document.querySelectorAll(".item-card.item-focused").forEach((c) => c.classList.remove("item-focused"));
+  A.focusItemId = id;
+  const next = A.mapMarkerById.get(id);
+  if (next) setMarkerLook(next, true);
+  if (id) document.getElementById("card-" + id)?.classList.add("item-focused");
+  const fitBtn = document.getElementById("mapFitBtn");
+  if (fitBtn) fitBtn.hidden = !id;
+}
+function fitToDayMarkers() {
+  const bounds = new google.maps.LatLngBounds();
+  A.mapMarkerById.forEach(({ item }) => bounds.extend({ lat: item.lat, lng: item.lng }));
+  if (A.mapMarkerById.size) A.map.fitBounds(bounds, 40);
+}
+function clearItemFocus() {
+  applyItemFocus(null);
+  fitToDayMarkers();
+}
+function onItemNumberTap(item) {
+  if (!mapsReady()) return;
+  if (A.focusItemId === item.id) { clearItemFocus(); return; }
+  if (item.lat == null || item.lng == null) { showToast("이 일정은 위치 정보가 없어요. ⋯ → 수정하기에서 장소를 골라주세요."); return; }
+  if (!A.mapMarkerById.has(item.id)) { showToast("출발 공항은 동선과 멀리 떨어져 있어 지도에 표시하지 않아요."); return; }
+  applyItemFocus(item.id);
+  A.map.panTo({ lat: item.lat, lng: item.lng });
+  if ((A.map.getZoom() || 0) < FOCUS_ZOOM) A.map.setZoom(FOCUS_ZOOM);
 }
 // Directions API는 한 요청이 담을 수 있는 지점 수에 한도가 있다(경유지 23 + 출발/도착 = 25지점).
 // 일정이 많은 날은 이 한도를 넘겨 요청이 통째로 실패하고 하루 경로 전체가 직선으로 떨어졌다.
@@ -696,6 +744,7 @@ async function drawRoute(items, color, opts = {}) {
 // ---------------- 일정 편집 화면 ----------------
 function bindEditScreen() {
   el("goMapFullBtn").addEventListener("click", () => showScreen("map"));
+  el("mapFitBtn").addEventListener("click", () => clearItemFocus());
   el("addItemBtn").addEventListener("click", () => openPlaceFormSheet({ mode: "add", dayIndex: A.activeDay }));
   el("aiEditBtn").addEventListener("click", openAiEditSheet);
   el("sortTimeBtn").addEventListener("click", sortDayByTime);
@@ -731,7 +780,10 @@ async function sortDayByTime() {
 // 그대로 주면 브라우저가 0으로 계산해버린다(CSS 퍼센트 하이트 스펙 특성). 그래서 px로 직접 계산한다.
 function applyMapBoxHeight() {
   const vh = window.innerHeight || 800;
-  el("editMapBox").style.height = Math.round((vh * A.mapPct) / 100) + "px";
+  const h = Math.round((vh * A.mapPct) / 100);
+  el("editMapBox").style.height = h + "px";
+  // 스크롤해도 지도가 위에 고정되므로, 손잡이 위치와 카드 스크롤 기준을 지도 높이에 맞춘다(style.css).
+  document.documentElement.style.setProperty("--edit-map-h", h + "px");
 }
 
 function bindResizeHandle() {
@@ -790,11 +842,18 @@ function renderEditScreen() {
 
   clearMapOverlays();
   if (mapsReady()) {
-    const { bounds, any } = placeMarkers(items, { onClick: (it) => { document.getElementById("card-" + it.id)?.scrollIntoView({ block: "center", behavior: "smooth" }); } });
+    const { bounds, any } = placeMarkers(items, { onClick: (it) => {
+      applyItemFocus(it.id);
+      document.getElementById("card-" + it.id)?.scrollIntoView({ block: "start", behavior: "smooth" });
+    } });
     drawRoute(withoutFarFlights(items), dc.base, {});
+    // 폴링 등으로 다시 그려져도 보던 지점을 유지하고, 다른 날로 넘어갔으면 강조를 푼다.
+    const keepFocus = A.mapMarkerById.has(A.focusItemId) ? A.focusItemId : null;
+    A.focusItemId = null;
+    applyItemFocus(keepFocus);
     // 후보 시트가 열려 있으면 지도 뷰는 후보 핀 기준(showCandidateMarkers)이 잡는다.
     // 여기서 일정 기준으로 다시 맞추면 후보 핀이 시트 뒤로 밀려 안 보인다.
-    if (any && !A.candidateMarkers.length) A.map.fitBounds(bounds, 40);
+    if (any && !keepFocus && !A.candidateMarkers.length) A.map.fitBounds(bounds, 40);
   }
 }
 
@@ -831,7 +890,8 @@ function renderItemCard(item, orderNum) {
   // 일반 항목과 sort_order가 겹치고, 서버 정렬이 불안정해져 순서가 깜빡인다).
   const autoManaged = item.category === "stay" || item.category === "move";
   const card = document.createElement("div");
-  card.className = "item-card" + (autoManaged ? " no-drag" : "");
+  card.className = "item-card" + (autoManaged ? " no-drag" : "") + (item.id === A.focusItemId ? " item-focused" : "");
+  card.style.setProperty("--day-color", dc.base);
   card.id = "card-" + item.id;
   card.dataset.id = item.id;
   const metaParts = [fmtTime(item.start_time), fmtDuration(item.duration_minutes), cat.label].filter(Boolean);
@@ -853,12 +913,16 @@ function renderItemCard(item, orderNum) {
       ${bookingInfoHtml(item)}
       ${memoHtml}
     </div>
-    <div class="num" style="border-color:${dc.base};color:${dc.base}">${orderNum}</div>
+    <button type="button" class="num" style="border-color:${dc.base};color:${dc.base}" aria-label="${orderNum}번 ${escapeHtml(item.place_name)} 지도에서 보기">${orderNum}</button>
     <button type="button" class="item-more-btn" aria-label="일정 더보기">⋯</button>
   `;
   card.querySelector(".item-more-btn").addEventListener("click", (e) => {
     e.stopPropagation();
     openItemActionSheet(item);
+  });
+  card.querySelector(".num").addEventListener("click", (e) => {
+    e.stopPropagation();
+    onItemNumberTap(item);
   });
   if (!autoManaged) bindCardDrag(card);
   return card;
