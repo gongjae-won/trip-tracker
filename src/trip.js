@@ -86,7 +86,7 @@ async function boot() {
   // loadGoogleMaps는 멱등(캐시된 프로미스)이라 enterApp에서 다시 호출해도 같은 로드를 공유한다.
   loadGoogleMaps().catch(() => {});
   try {
-    A.tripState = await apiFetch(STATE_PATH);
+    A.tripState = await loadInitialState();
   } catch (err) {
     // 여행이 지워졌거나 코드가 틀린 경우 '직전 여행'으로 자동 이동하지 않게 지운다(오프라인 실패는 유지).
     if (!(err instanceof TypeError)) { try { localStorage.removeItem(LAST_TRIP_KEY); } catch (_) {} }
@@ -101,6 +101,31 @@ async function boot() {
     return;
   }
   enterApp();
+}
+
+// 신호가 약해 첫 조회가 늦으면 마지막으로 받은 일정부터 보여 준다. 최신 데이터는 폴링이 이어서 반영한다.
+const STATE_WAIT_MS = 4000;
+function loadInitialState() {
+  const live = apiFetch(STATE_PATH);
+  live.catch(() => {});
+  const saved = new Promise((resolve) => {
+    setTimeout(() => {
+      savedState().then((state) => {
+        if (!state) return;
+        showToast("신호가 약해 저장된 일정을 먼저 보여 드려요.");
+        resolve(state);
+      });
+    }, STATE_WAIT_MS);
+  });
+  return Promise.race([live, saved]);
+}
+async function savedState() {
+  try {
+    const hit = await caches.match(window.API_BASE_URL + STATE_PATH, { ignoreVary: true });
+    return hit ? await hit.json() : null;
+  } catch (_) {
+    return null;
+  }
 }
 
 function showJoinGate() {
@@ -419,6 +444,7 @@ async function pollOnce() {
       _pollBackoff = Math.min(_pollBackoff + 1, POLL_MAX_BACKOFF);
       _pollSkip = _pollBackoff; // 다음 조회까지 이만큼의 틱을 건너뜀
     }
+    saveTicketsForOffline(); // 다른 사람이 올린 티켓, 전에 받다 실패한 티켓도 여기서 받아 둔다
   } catch (_) { /* 일시적 네트워크 오류는 무시하고 다음 주기에 재시도 */ }
 }
 
