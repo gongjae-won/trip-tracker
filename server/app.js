@@ -114,6 +114,21 @@ setInterval(() => {
   }
 }, 5 * 60 * 1000).unref();
 
+// Claude를 호출하는 엔드포인트는 인증이 없어서, 호출 횟수를 IP별로 제한해 API 비용을 보호한다.
+// 정상 사용은 걸리지 않는 수준이다. 윈도우는 위 청소 주기(15분) 안에 맞춘다.
+const AI_WINDOW_MS = 15 * 60 * 1000;
+function aiRateLimited(req, res, name, max) {
+  const key = `ai:${name}:${clientIp(req)}`;
+  const rl = rateLimit(key, { max, windowMs: AI_WINDOW_MS });
+  if (rl.limited) {
+    res.setHeader("Retry-After", String(rl.retryAfter));
+    res.status(429).json({ error: `AI 요청이 너무 많아요. ${Math.ceil(rl.retryAfter / 60)}분 뒤에 다시 시도해주세요.` });
+    return true;
+  }
+  rateAddFailure(key, AI_WINDOW_MS);
+  return false;
+}
+
 function clientIp(req) {
   // Railway 등 프록시 뒤에서는 x-forwarded-for의 첫 IP가 실제 클라이언트. 없으면 소켓 주소.
   const xff = req.headers["x-forwarded-for"];
@@ -253,6 +268,8 @@ const sameName = (a, b) => String(a || "").trim().toLowerCase() === String(b || 
 // structured outputs는 스키마에 맞는 JSON을 보장한다. 호출부는 그대로 tool.input_schema를 넘기면 된다.
 // thinking이 기본으로 켜진 모델이라 thinking 토큰도 max_tokens에 들어가므로 여유분을 더한다.
 const THINKING_HEADROOM = 4000;
+// 응답이 끝없이 늦어져도 요청이 영원히 매달리지 않게 끊는다. 긴 여행 생성이 1분 안팎이라 여유를 둔다.
+const CLAUDE_TIMEOUT_MS = 180 * 1000;
 // structured outputs 스키마 제약: 모든 object에 additionalProperties:false, 숫자/길이 제약 미지원.
 function toStrictSchema(node) {
   if (Array.isArray(node)) return node.map(toStrictSchema);
@@ -270,6 +287,7 @@ async function callClaude({ system, messages, tool, maxTokens = 1024, model = CL
   const budget = maxTokens + THINKING_HEADROOM;
   const res = await fetch("https://api.anthropic.com/v1/messages", {
     method: "POST",
+    signal: AbortSignal.timeout(CLAUDE_TIMEOUT_MS),
     headers: {
       "content-type": "application/json",
       "x-api-key": ANTHROPIC_API_KEY,
@@ -448,6 +466,7 @@ app.use(express.static(path.join(__dirname, "../src")));
 // 숙소 AI 추천 (일자별). 트립 생성 전/후 어디서나 city/dates/style만 있으면 호출 가능한 stateless 엔드포인트.
 app.post("/api/accommodation/suggest", async (req, res) => {
   try {
+    if (aiRateLimited(req, res, "suggest", 20)) return;
     const { city, country, start_date, end_date, style } = req.body;
     if (!city || !start_date || !end_date) {
       return res.status(400).json({ error: "city, start_date, end_date는 필수입니다." });
@@ -503,12 +522,14 @@ app.post("/api/accommodation/suggest", async (req, res) => {
 // 생성한다. 실제 위경도는 프론트에서 Google Places Text Search로 찾아 붙인 뒤 배치 저장한다.
 app.post("/api/itinerary/generate", async (req, res) => {
   try {
+    if (aiRateLimited(req, res, "generate", 10)) return;
     const { city, country, start_date, end_date, style, request_text, accommodation } = req.body;
     if (!city || !start_date || !end_date) {
       return res.status(400).json({ error: "city, start_date, end_date는 필수입니다." });
     }
     const days = nightsBetween(start_date, end_date) + 1;
     if (days < 1) return res.status(400).json({ error: "오는 날은 가는 날보다 늦어야 합니다." });
+    if (days > 60) return res.status(400).json({ error: "AI 일정 생성은 60일까지 가능합니다." });
 
     const input = await callClaude({
       system:
@@ -534,7 +555,7 @@ app.post("/api/itinerary/generate", async (req, res) => {
         }
       ],
       // 장소당 city/search_query가 붙어 토큰이 늘었다. 예전 상한(4096)은 13일 일정이면 하루 3곳 정도로 빈약해졌다.
-      maxTokens: Math.min(16000, 800 + 800 * days),
+      maxTokens: Math.min(24000, 800 + 1500 * days),
       tool: {
         name: "set_itinerary",
         description: "일자별 방문 장소 리스트를 반환한다.",
@@ -585,6 +606,7 @@ app.post("/api/itinerary/generate", async (req, res) => {
 // 편집 op(add/update/delete) 목록을 반환한다. 좌표 resolve와 실제 저장은 프론트가 diff 확인 후 수행한다.
 app.post("/api/itinerary/edit", async (req, res) => {
   try {
+    if (aiRateLimited(req, res, "edit", 20)) return;
     const { city, country, days, start_date, request_text, itinerary } = req.body;
     if (!request_text || !request_text.trim()) {
       return res.status(400).json({ error: "수정 요청 내용(request_text)은 필수입니다." });
@@ -616,7 +638,7 @@ app.post("/api/itinerary/edit", async (req, res) => {
           })
         }
       ],
-      maxTokens: 3000,
+      maxTokens: 6000,
       model: CLAUDE_MODEL_SMART,
       tool: {
         name: "edit_itinerary",
@@ -702,7 +724,7 @@ app.post("/api/trips/:code/items/batch", async (req, res) => {
         booking_status: normBookingStatus(it.booking_status),
         booking_info: (it.booking_info || "").trim() || null,
         is_added: false,
-        is_ai: true, // 이 batch는 AI 일정 생성에서만 호출된다
+        is_ai: it.is_ai !== false, // 기본은 AI 생성. 사용자가 준 일정을 일괄 입력할 땐 false로 보낸다
         sort_order: maxByDay[it.day_index]
       };
     });
@@ -1160,6 +1182,7 @@ app.put("/api/trips/:code/items/:itemId", async (req, res) => {
     for (const f of fields) if (req.body[f] !== undefined) patch[f] = req.body[f];
     if (req.body.booking_status !== undefined) patch.booking_status = normBookingStatus(req.body.booking_status);
     if (req.body.booking_info !== undefined) patch.booking_info = (req.body.booking_info || "").trim() || null;
+    if (typeof req.body.is_ai === "boolean") patch.is_ai = req.body.is_ai;
     // 장소(이름/좌표)가 바뀌면 저장해둔 영업시간은 다른 장소 것이 되므로 비운다(화면이 다시 불러온다).
     if (patch.place_name !== undefined || patch.lat !== undefined || patch.lng !== undefined) patch.hours = null;
 
