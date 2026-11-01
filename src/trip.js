@@ -555,9 +555,17 @@ function pinIconUrl({ color, text, shape, icon, iconColor }) {
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="30" height="30" viewBox="0 0 26 26">${shapeSvg}${inner}</svg>`;
   return "data:image/svg+xml;charset=UTF-8," + encodeURIComponent(svg);
 }
+// 숙소는 일차 색과 상관없이 어두운 단색 + 흰 집 도형으로 그려 번호 핀 사이에서 바로 찾게 한다.
+const STAY_PIN_COLOR = "#4B4637";
+const HOME_PATH = "M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z";
+const STAY_PIN_SIZE = 38;
+function stayPinUrl() {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 40 40"><rect x="2" y="2" width="36" height="36" rx="11" fill="${STAY_PIN_COLOR}" stroke="#fff" stroke-width="3"/><path transform="translate(8 7.5) scale(1)" fill="#fff" d="${HOME_PATH}"/></svg>`;
+  return "data:image/svg+xml;charset=UTF-8," + encodeURIComponent(svg);
+}
 function iconForItem(item, orderNum) {
   const color = dayColor(item.day_index).base;
-  if (item.category === "stay") return pinIconUrl({ color, text: "⌂", shape: "stay" });
+  if (item.category === "stay") return stayPinUrl();
   if (item.category === "move") return pinIconUrl({ color: "#B7B1A2", shape: "stay", icon: "plane", iconColor: "#4B4637" });
   if (item.is_added) return pinIconUrl({ color, text: "✦", shape: "added" });
   if (item.status === "visited") return pinIconUrl({ color, text: "✓", shape: "visited" });
@@ -592,16 +600,20 @@ function placeMarkers(items, opts = {}) {
     any = true;
     const pos = { lat: item.lat, lng: item.lng };
     bounds.extend(pos);
+    const isStay = item.category === "stay";
+    const size = isStay ? STAY_PIN_SIZE : 30;
+    const baseZ = isStay ? google.maps.Marker.MAX_ZINDEX : undefined; // 다른 핀에 가려지지 않게 위로 올린다
     const marker = new google.maps.Marker({
       position: pos,
       map: A.map,
       title: item.place_name,
-      icon: { url: iconForItem(item, idx + 1), scaledSize: new google.maps.Size(30, 30), anchor: new google.maps.Point(15, 15) },
-      opacity: opts.opacity || 1
+      icon: { url: iconForItem(item, idx + 1), scaledSize: new google.maps.Size(size, size), anchor: new google.maps.Point(size / 2, size / 2) },
+      opacity: opts.opacity || 1,
+      zIndex: baseZ
     });
     if (opts.onClick) marker.addListener("click", () => opts.onClick(item));
     A.mapMarkers.push(marker);
-    A.mapMarkerById.set(item.id, { marker, item, orderNum: idx + 1, baseIcon: marker.getIcon(), hidden: false });
+    A.mapMarkerById.set(item.id, { marker, item, orderNum: idx + 1, baseIcon: marker.getIcon(), baseZ, hidden: false });
   });
   if (opts.groupSamePlace) groupSamePlaceMarkers();
   return { bounds, any };
@@ -619,16 +631,22 @@ function groupSamePlaceMarkers() {
     if (entries.length < 2) return;
     const nums = entries.map((e) => e.orderNum);
     const text = nums.slice(0, 2).join("·") + (nums.length > 2 ? "+" : "");
-    const width = 16 + text.length * 7;
+    // 숙소가 묶이면 번호만 남아 숙소 표시가 사라지므로, 집 도형을 함께 그린 어두운 핀으로 만든다.
+    const hasStay = entries.some((e) => e.item.category === "stay");
+    const width = hasStay ? 40 + text.length * 8 : 16 + text.length * 7;
+    const height = hasStay ? STAY_PIN_SIZE : 26;
     const color = dayColor(entries[0].item.day_index).base;
-    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="26" viewBox="0 0 ${width} 26"><rect x="1.25" y="1.25" width="${width - 2.5}" height="23.5" rx="11.75" fill="#fff" stroke="${color}" stroke-width="2.5"/><text x="${width / 2}" y="17" text-anchor="middle" font-family="Arial,sans-serif" font-size="10.5" font-weight="800" fill="${color}">${text}</text></svg>`;
+    const svg = hasStay
+      ? `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}"><rect x="1.5" y="1.5" width="${width - 3}" height="${height - 3}" rx="11" fill="${STAY_PIN_COLOR}" stroke="#fff" stroke-width="3"/><path transform="translate(7 7)" fill="#fff" d="${HOME_PATH}"/><text x="33" y="24" font-family="Arial,sans-serif" font-size="13" font-weight="800" fill="#fff">${text}</text></svg>`
+      : `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="26" viewBox="0 0 ${width} 26"><rect x="1.25" y="1.25" width="${width - 2.5}" height="23.5" rx="11.75" fill="#fff" stroke="${color}" stroke-width="2.5"/><text x="${width / 2}" y="17" text-anchor="middle" font-family="Arial,sans-serif" font-size="10.5" font-weight="800" fill="${color}">${text}</text></svg>`;
     const icon = {
       url: "data:image/svg+xml;charset=UTF-8," + encodeURIComponent(svg),
-      scaledSize: new google.maps.Size(width, 26),
-      anchor: new google.maps.Point(width / 2, 13)
+      scaledSize: new google.maps.Size(width, height),
+      anchor: new google.maps.Point(width / 2, height / 2)
     };
+    const baseZ = hasStay ? google.maps.Marker.MAX_ZINDEX : undefined;
     entries.forEach((entry, i) => {
-      if (i === 0) { entry.baseIcon = icon; entry.marker.setIcon(icon); }
+      if (i === 0) { entry.baseIcon = icon; entry.baseZ = baseZ; entry.marker.setIcon(icon); entry.marker.setZIndex(baseZ); }
       else { entry.hidden = true; entry.marker.setVisible(false); }
     });
   });
@@ -648,7 +666,7 @@ function setMarkerLook(entry, focused) {
   } else {
     marker.setIcon(entry.baseIcon);
     marker.setVisible(!entry.hidden);
-    marker.setZIndex(undefined);
+    marker.setZIndex(entry.baseZ);
   }
 }
 // 카드·핀 강조만 맞춘다. 지도 시점은 호출하는 쪽에서 정한다.
