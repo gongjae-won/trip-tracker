@@ -7,7 +7,8 @@ let slowUntil = 0;
 const SHELL = [
   "index.html", "trip.html",
   "style.css", "shared.js", "index.js", "trip.js", "config.js",
-  "manifest.webmanifest", "icon-192.png", "icon-512.png", "apple-touch-icon.png"
+  "manifest.webmanifest", "icon-192.png", "icon-512.png", "apple-touch-icon.png",
+  "vendor/pdfjs/pdf.min.mjs", "vendor/pdfjs/pdf.worker.min.mjs"
 ];
 
 self.addEventListener("install", (e) => {

@@ -1013,15 +1013,140 @@ async function openTicket(id) {
     const blob = await (await fetchTicketResponse(id)).blob();
     const url = URL.createObjectURL(blob);
     const isPdf = ticket.mime === "application/pdf";
-    openSheet(`
+    const sheet = openSheet(`
       <div class="sheet-grab"></div>
       <div class="sheet-title">${escapeHtml(ticket.file_name)}</div>
-      <div class="ticket-view">${isPdf ? `<iframe src="${url}" title="${escapeHtml(ticket.file_name)}"></iframe>` : `<img src="${url}" alt="${escapeHtml(ticket.file_name)}">`}</div>
+      <div class="ticket-view"><div class="ticket-pages">${isPdf ? `<div class="ticket-status">불러오는 중…</div>` : `<img src="${url}" alt="${escapeHtml(ticket.file_name)}">`}</div></div>
+      <div class="ticket-zoom">
+        <button type="button" class="ticket-zoom-btn" data-zoom="out" aria-label="축소">−</button>
+        <button type="button" class="ticket-zoom-btn" data-zoom="fit">화면에 맞춤</button>
+        <button type="button" class="ticket-zoom-btn" data-zoom="in" aria-label="확대">+</button>
+      </div>
       <a class="btn btn-outline ticket-open" href="${url}" target="_blank" rel="noopener" download="${escapeHtml(ticket.file_name)}">전체 화면으로 열기 · 저장</a>
     `, { className: "sheet-ticket" });
+    bindTicketZoom(sheet);
+    if (isPdf) renderPdfPages(blob, sheet.querySelector(".ticket-pages"), ticket.file_name);
   } catch (_) {
     showToast("파일을 불러오지 못했어요. 인터넷 연결을 확인해 주세요.");
   }
+}
+
+// 브라우저 기본 PDF 표시는 기기마다 크기·확대 동작이 달라, PDF.js로 직접 그려 이미지와 같은 방식으로 다룬다.
+const PDFJS_DIR = new URL("vendor/pdfjs/", location.href).href;
+let _pdfjsLoad = null;
+function loadPdfjs() {
+  if (!_pdfjsLoad) {
+    _pdfjsLoad = import(`${PDFJS_DIR}pdf.min.mjs`).then((lib) => {
+      lib.GlobalWorkerOptions.workerSrc = `${PDFJS_DIR}pdf.worker.min.mjs`;
+      return lib;
+    }).catch((err) => {
+      _pdfjsLoad = null;
+      throw err;
+    });
+  }
+  return _pdfjsLoad;
+}
+const PDF_RENDER_MAX_WIDTH = 1800;
+const PDF_RENDER_MANY_PAGES_WIDTH = 1200; // 쪽이 많으면 메모리 한도(특히 iOS)에 걸리지 않게 해상도를 낮춘다
+async function renderPdfPages(blob, pages, fileName) {
+  let pdf = null;
+  try {
+    const lib = await loadPdfjs();
+    pdf = await lib.getDocument({
+      data: await blob.arrayBuffer(),
+      cMapUrl: `${PDFJS_DIR}cmaps/`,
+      cMapPacked: true,
+      standardFontDataUrl: `${PDFJS_DIR}standard_fonts/`,
+      isEvalSupported: false
+    }).promise;
+    const limit = pdf.numPages > 8 ? PDF_RENDER_MANY_PAGES_WIDTH : PDF_RENDER_MAX_WIDTH;
+    const targetWidth = Math.min(limit, pages.clientWidth * (window.devicePixelRatio || 1) * 2);
+    pages.innerHTML = "";
+    for (let n = 1; n <= pdf.numPages && pages.isConnected; n++) {
+      const page = await pdf.getPage(n);
+      const viewport = page.getViewport({ scale: targetWidth / page.getViewport({ scale: 1 }).width });
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.floor(viewport.width);
+      canvas.height = Math.floor(viewport.height);
+      canvas.setAttribute("role", "img");
+      canvas.setAttribute("aria-label", `${fileName} ${n}쪽`);
+      pages.appendChild(canvas);
+      await page.render({ canvasContext: canvas.getContext("2d"), viewport }).promise;
+      page.cleanup();
+    }
+  } catch (err) {
+    console.warn("[ticket] PDF 표시 실패:", err);
+    if (pages.isConnected) pages.innerHTML = `<div class="ticket-status">여기서 표시하지 못했어요. 아래 '전체 화면으로 열기'를 눌러 주세요.</div>`;
+  } finally {
+    if (pdf) pdf.destroy();
+  }
+}
+
+const TICKET_ZOOM_MAX = 5;
+const TICKET_ZOOM_STEP = 1.5;
+const TICKET_DOUBLE_TAP_ZOOM = 2.5;
+const DOUBLE_TAP_MS = 300;
+function bindTicketZoom(sheet) {
+  const view = sheet.querySelector(".ticket-view");
+  const pages = sheet.querySelector(".ticket-pages");
+  let zoom = 1;
+  // (x, y) 지점이 손가락 아래에 그대로 남도록 스크롤을 함께 옮긴다.
+  const zoomTo = (next, x = view.clientWidth / 2, y = view.clientHeight / 2) => {
+    const fx = (view.scrollLeft + x) / pages.offsetWidth;
+    const fy = (view.scrollTop + y) / pages.offsetHeight;
+    zoom = Math.min(TICKET_ZOOM_MAX, Math.max(1, next));
+    pages.style.width = zoom === 1 ? "" : `${view.clientWidth * zoom}px`;
+    view.scrollLeft = fx * pages.offsetWidth - x;
+    view.scrollTop = fy * pages.offsetHeight - y;
+  };
+  const pointIn = (clientX, clientY) => {
+    const r = view.getBoundingClientRect();
+    return { x: clientX - r.left, y: clientY - r.top };
+  };
+
+  let pinch = null;
+  let lastTap = 0;
+  let moved = false;
+  const pinchOf = (touches) => {
+    const [a, b] = touches;
+    return {
+      dist: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) || 1,
+      ...pointIn((a.clientX + b.clientX) / 2, (a.clientY + b.clientY) / 2)
+    };
+  };
+  view.addEventListener("touchstart", (e) => {
+    moved = e.touches.length > 1;
+    if (e.touches.length === 2) pinch = { start: pinchOf(e.touches).dist, zoom };
+  }, { passive: true });
+  view.addEventListener("touchmove", (e) => {
+    moved = true;
+    if (e.touches.length !== 2 || !pinch) return;
+    e.preventDefault();
+    const now = pinchOf(e.touches);
+    zoomTo(pinch.zoom * now.dist / pinch.start, now.x, now.y);
+  }, { passive: false });
+  view.addEventListener("touchend", (e) => {
+    if (e.touches.length < 2) pinch = null;
+    if (moved || e.touches.length) return;
+    const time = e.timeStamp;
+    if (time - lastTap < DOUBLE_TAP_MS) {
+      e.preventDefault(); // 이어지는 클릭과 브라우저의 두 번 탭 동작을 막는다
+      const t = e.changedTouches[0];
+      const p = pointIn(t.clientX, t.clientY);
+      zoomTo(zoom > 1 ? 1 : TICKET_DOUBLE_TAP_ZOOM, p.x, p.y);
+      lastTap = 0;
+    } else {
+      lastTap = time;
+    }
+  }, { passive: false });
+  view.addEventListener("dblclick", (e) => {
+    const p = pointIn(e.clientX, e.clientY);
+    zoomTo(zoom > 1 ? 1 : TICKET_DOUBLE_TAP_ZOOM, p.x, p.y);
+  });
+  sheet.querySelectorAll(".ticket-zoom-btn").forEach((b) => b.addEventListener("click", () => {
+    const kind = b.dataset.zoom;
+    zoomTo(kind === "fit" ? 1 : kind === "in" ? zoom * TICKET_ZOOM_STEP : zoom / TICKET_ZOOM_STEP);
+  }));
 }
 function readFileBase64(file) {
   return new Promise((resolve, reject) => {

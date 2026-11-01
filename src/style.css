@@ -508,7 +508,12 @@ a:hover { color: #2F5FB8; text-decoration: underline; }
 .ticket-row .ticket-btn { flex: 1; min-width: 0; text-align: left; }
 .ticket-del { width: 40px; height: 36px; flex-shrink: 0; border: 1px solid var(--border); background: #fff; border-radius: 10px; cursor: pointer; }
 .sheet-ticket { max-height: 92vh; }
-.ticket-view { margin-top: 10px; height: 62vh; border: 1px solid var(--border); border-radius: 12px; overflow: auto; background: #fff; }
-.ticket-view iframe { width: 100%; height: 100%; border: 0; display: block; }
-.ticket-view img { width: 100%; display: block; }
-.ticket-open { display: block; text-align: center; margin-top: 10px; padding: 14px; font-size: 13px; }
+.ticket-view { margin-top: 10px; height: 58vh; border: 1px solid var(--border); border-radius: 12px; overflow: auto; overscroll-behavior: contain; background: #fff; touch-action: pan-x pan-y; }
+.ticket-pages { width: 100%; }
+.ticket-pages img, .ticket-pages canvas { width: 100%; height: auto; display: block; }
+.ticket-pages canvas + canvas { border-top: 8px solid var(--surface-soft); }
+.ticket-status { padding: 32px 16px; text-align: center; font-size: 13px; color: var(--text-secondary); }
+.ticket-zoom { display: flex; gap: 8px; margin-top: 8px; }
+.ticket-zoom-btn { min-height: 40px; min-width: 52px; border: 1px solid var(--border); background: #fff; color: var(--text-primary); border-radius: 10px; font: inherit; font-size: 13px; font-weight: 700; cursor: pointer; }
+.ticket-zoom-btn[data-zoom="fit"] { flex: 1; }
+.ticket-open { display: block; text-align: center; margin-top: 8px; padding: 12px; font-size: 13px; }
