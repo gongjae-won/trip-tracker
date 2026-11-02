@@ -1414,6 +1414,7 @@ function itemEmoji(item) {
   if (item.category !== "transit") return cat.emoji;
   const name = item.place_name || "";
   if (isRailItem(item)) return "🚆";
+  if (/버스|셔틀|\bbus\b|alsa/i.test(name) && !/택시\/버스|또는 버스/.test(name)) return "🚌";
   if (/드라이브|렌터카/.test(name)) return "🚗";
   if (/도보/.test(name)) return "🚶";
   return cat.emoji;
