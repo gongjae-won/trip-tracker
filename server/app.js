@@ -739,6 +739,7 @@ app.post("/api/trips/:code/items/batch", async (req, res) => {
         notes: it.notes || "",
         booking_status: normBookingStatus(it.booking_status),
         booking_info: (it.booking_info || "").trim() || null,
+        ...arrivalFields(it),
         is_added: false,
         is_ai: it.is_ai !== false, // 기본은 AI 생성. 사용자가 준 일정을 일괄 입력할 땐 false로 보낸다
         sort_order: maxByDay[it.day_index]
@@ -991,6 +992,21 @@ app.put("/api/trips/:code/my-pin", async (req, res) => {
   }
 });
 
+// 이동 일정의 도착지(열차 도착역 등). 이름이 비면 도착지 전체를 지운다.
+const ARRIVAL_KEYS = ["to_place_name", "to_address", "to_lat", "to_lng", "arrive_time"];
+function arrivalFields(src) {
+  const name = (src.to_place_name || "").trim();
+  if (!name) return { to_place_name: null, to_address: null, to_lat: null, to_lng: null, arrive_time: null };
+  const num = (v) => (v === null || v === undefined || v === "" || !Number.isFinite(+v) ? null : +v);
+  return {
+    to_place_name: name,
+    to_address: (src.to_address || "").trim() || null,
+    to_lat: num(src.to_lat),
+    to_lng: num(src.to_lng),
+    arrive_time: src.arrive_time || null
+  };
+}
+
 // 일정 항목 추가
 app.post("/api/trips/:code/items", async (req, res) => {
   try {
@@ -1024,6 +1040,7 @@ app.post("/api/trips/:code/items", async (req, res) => {
         category: category || "tour", place_name, address,
         lat, lng, start_time, duration_minutes, notes,
         booking_status: normBookingStatus(booking_status), booking_info: (booking_info || "").trim() || null,
+        ...arrivalFields(req.body),
         is_added: !!is_added, is_ai: !!is_ai, sort_order: nextOrder
       })
       .select()
@@ -1199,6 +1216,7 @@ app.put("/api/trips/:code/items/:itemId", async (req, res) => {
     if (req.body.booking_status !== undefined) patch.booking_status = normBookingStatus(req.body.booking_status);
     if (req.body.booking_info !== undefined) patch.booking_info = (req.body.booking_info || "").trim() || null;
     if (typeof req.body.is_ai === "boolean") patch.is_ai = req.body.is_ai;
+    if (ARRIVAL_KEYS.some((k) => req.body[k] !== undefined)) Object.assign(patch, arrivalFields(req.body));
     // 장소(이름/좌표)가 바뀌면 저장해둔 영업시간은 다른 장소 것이 되므로 비운다(화면이 다시 불러온다).
     if (patch.place_name !== undefined || patch.lat !== undefined || patch.lng !== undefined) patch.hours = null;
 

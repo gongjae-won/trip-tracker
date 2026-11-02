@@ -543,6 +543,8 @@ function pinIconUrl({ color, text, shape, icon, iconColor }) {
     fg = "#4B4637";
   } else if (shape === "added") {
     shapeSvg = `<rect x="5" y="5" width="16" height="16" rx="4" fill="${color}" stroke="#fff" stroke-width="2" transform="rotate(45 13 13)"/>`;
+  } else if (shape === "arrival") {
+    shapeSvg = `<rect x="1.5" y="1.5" width="23" height="23" rx="5" fill="${color}" stroke="#fff" stroke-width="2"/>`;
   } else if (shape === "planned") {
     shapeSvg = `<circle cx="13" cy="13" r="10.5" fill="#fff" stroke="${color}" stroke-width="2.5"/>`;
     fg = color;
@@ -566,11 +568,31 @@ function stayPinUrl() {
 function iconForItem(item, orderNum) {
   const color = dayColor(item.day_index).base;
   if (item.category === "stay") return stayPinUrl();
+  if (item._arrivalOf) return pinIconUrl({ color: item.status === "skipped" ? "#CFCBC2" : color, text: String(orderNum), shape: "arrival" });
   if (item.category === "move") return pinIconUrl({ color: "#B7B1A2", shape: "stay", icon: "plane", iconColor: "#4B4637" });
   if (item.is_added) return pinIconUrl({ color, text: "✦", shape: "added" });
   if (item.status === "visited") return pinIconUrl({ color, text: "✓", shape: "visited" });
   if (item.status === "skipped") return pinIconUrl({ color: "#CFCBC2", text: String(orderNum), shape: "visited" });
   return pinIconUrl({ color, text: String(orderNum), shape: "planned" });
+}
+// 이동 일정에 도착지(to_lat/to_lng)가 있으면 지도에선 출발·도착 두 지점으로 펼친다. 도착 지점은
+// 원래 일정을 복사한 가짜 항목(id에 ':to', _arrivalOf=원래 id)이라 핀·경로·포커스가 그대로 다룰 수 있다.
+const ARRIVAL_SUFFIX = ":to";
+function hasArrival(item) {
+  return item.to_lat != null && item.to_lng != null;
+}
+function arrivalPoint(item) {
+  return {
+    ...item, id: item.id + ARRIVAL_SUFFIX, _arrivalOf: item.id, _rail: isRailItem(item),
+    place_name: item.to_place_name, address: item.to_address, lat: item.to_lat, lng: item.to_lng,
+    start_time: item.arrive_time, duration_minutes: null
+  };
+}
+function expandArrivals(items) {
+  return items.flatMap((i) => (hasArrival(i) ? [i, arrivalPoint(i)] : [i]));
+}
+function baseItemOf(item) {
+  return item._arrivalOf ? A.tripState.items.find((i) => i.id === item._arrivalOf) || item : item;
 }
 function withoutFarFlights(items) {
   const far = farFlightIds(items);
@@ -595,7 +617,9 @@ function placeMarkers(items, opts = {}) {
   const bounds = new google.maps.LatLngBounds();
   let any = false;
   const hide = farFlightIds(items);
-  items.forEach((item, idx) => {
+  const nums = new Map(items.map((it, idx) => [it.id, idx + 1]));
+  expandArrivals(items).forEach((item) => {
+    const orderNum = nums.get(item._arrivalOf || item.id);
     if (item.lat == null || item.lng == null || hide.has(item.id)) return;
     any = true;
     const pos = { lat: item.lat, lng: item.lng };
@@ -606,14 +630,14 @@ function placeMarkers(items, opts = {}) {
     const marker = new google.maps.Marker({
       position: pos,
       map: A.map,
-      title: item.place_name,
-      icon: { url: iconForItem(item, idx + 1), scaledSize: new google.maps.Size(size, size), anchor: new google.maps.Point(size / 2, size / 2) },
+      title: item._arrivalOf ? `${orderNum}번 도착 · ${item.place_name}` : item.place_name,
+      icon: { url: iconForItem(item, orderNum), scaledSize: new google.maps.Size(size, size), anchor: new google.maps.Point(size / 2, size / 2) },
       opacity: opts.opacity || 1,
       zIndex: baseZ
     });
     if (opts.onClick) marker.addListener("click", () => opts.onClick(item));
     A.mapMarkers.push(marker);
-    A.mapMarkerById.set(item.id, { marker, item, orderNum: idx + 1, baseIcon: marker.getIcon(), baseZ, hidden: false });
+    A.mapMarkerById.set(item.id, { marker, item, orderNum, baseIcon: marker.getIcon(), baseZ, hidden: false });
   });
   if (opts.groupSamePlace) groupSamePlaceMarkers();
   return { bounds, any };
@@ -659,7 +683,7 @@ function setMarkerLook(entry, focused) {
   const { marker, item, orderNum } = entry;
   if (focused) {
     const auto = item.category === "stay" || item.category === "move";
-    const url = auto ? iconForItem(item, orderNum) : pinIconUrl({ color: dayColor(item.day_index).base, text: String(orderNum), shape: "visited" });
+    const url = auto || item._arrivalOf ? iconForItem(item, orderNum) : pinIconUrl({ color: dayColor(item.day_index).base, text: String(orderNum), shape: "visited" });
     marker.setIcon({ url, scaledSize: new google.maps.Size(44, 44), anchor: new google.maps.Point(22, 22) });
     marker.setVisible(true);
     marker.setZIndex(google.maps.Marker.MAX_ZINDEX + 1);
@@ -679,7 +703,7 @@ function applyItemFocus(id) {
   A.focusItemId = id;
   const next = A.mapMarkerById.get(id);
   if (next) setMarkerLook(next, true);
-  if (id) document.getElementById("card-" + id)?.classList.add("item-focused");
+  if (id) document.getElementById("card-" + (next?.item._arrivalOf || id))?.classList.add("item-focused");
   const fitBtn = document.getElementById("mapFitBtn");
   if (fitBtn) fitBtn.hidden = !id;
   updateMapStepper();
@@ -719,7 +743,7 @@ function updateMapStepper() {
   const i = entries.findIndex((e) => e.item.id === A.focusItemId);
   box.hidden = i < 0;
   if (i < 0) return;
-  el("mapStepLabel").textContent = `${entries[i].orderNum}번 · ${i + 1}/${entries.length}`;
+  el("mapStepLabel").textContent = `${entries[i].orderNum}번${entries[i].item._arrivalOf ? " 도착" : ""} · ${i + 1}/${entries.length}`;
   el("mapPrevBtn").disabled = i === 0;
   el("mapNextBtn").disabled = i === entries.length - 1;
 }
@@ -728,7 +752,7 @@ function stepMapFocus(delta) {
   const next = entries[entries.findIndex((e) => e.item.id === A.focusItemId) + delta];
   if (!next) return;
   focusAndPan(next.item);
-  document.getElementById("card-" + next.item.id)?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  document.getElementById("card-" + (next.item._arrivalOf || next.item.id))?.scrollIntoView({ block: "nearest", behavior: "smooth" });
 }
 function focusAndPan(item) {
   applyItemFocus(item.id);
@@ -771,7 +795,7 @@ function chunkRoutePoints(pts) {
 const _routeCache = new Map();
 const ROUTE_CACHE_MAX = 60;
 function routeCacheKey(pts) {
-  return pts.map((p) => p.lat.toFixed(5) + "," + p.lng.toFixed(5) + (isRailItem(p) ? "r" : "")).join(";");
+  return pts.map((p) => p.lat.toFixed(5) + "," + p.lng.toFixed(5) + (isRailItem(p) ? "r" : "") + (p._arrivalOf ? "a" : "")).join(";");
 }
 
 // 직선거리 1.5km(도보 약 20분) 미만 구간은 도보로 그린다. 예전엔 전부 DRIVING이라 그라나다 구시가지처럼
@@ -779,10 +803,15 @@ function routeCacheKey(pts) {
 const WALK_MAX_KM = 1.5;
 const RAIL_MIN_KM = 20;
 function isRailItem(item) {
+  if (item._arrivalOf) return item._rail;
   return item.category === "transit" && /renfe|\bave\b|avant|alvia|열차/i.test(item.place_name || "");
 }
 function legMode(a, b) {
   const km = haversineKm(a, b);
+  // 출발 → 그 일정의 도착 지점: 열차면 점선 직선, 아니면(버스·차) 도로.
+  if (b._arrivalOf && b._arrivalOf === a.id) return isRailItem(a) && km >= RAIL_MIN_KM ? "RAIL" : km < WALK_MAX_KM ? "WALKING" : "DRIVING";
+  // 도착지가 따로 있는 일정 앞뒤 구간은 실제 지상 이동이라 열차로 추정하지 않는다.
+  if (a._arrivalOf || hasArrival(b)) return km < WALK_MAX_KM ? "WALKING" : "DRIVING";
   // 열차는 도로로 그리면 실제와 다르므로 Directions 없이 긴 점선 직선으로 그린다.
   if (km >= RAIL_MIN_KM && (isRailItem(a) || isRailItem(b))) return "RAIL";
   return km < WALK_MAX_KM ? "WALKING" : "DRIVING";
@@ -853,7 +882,7 @@ function rememberRouteLegs(seg) {
 }
 
 async function drawRoute(items, color, opts = {}) {
-  const pts = items.filter((i) => i.lat != null && i.lng != null);
+  const pts = expandArrivals(items).filter((i) => i.lat != null && i.lng != null);
   if (pts.length < 2) return null;
 
   // 캐시 히트: 네트워크 없이 즉시 그린다(동기 실행이라 세대 경쟁 없음).
@@ -1328,7 +1357,7 @@ function renderEditScreen() {
   if (mapsReady()) {
     const { bounds, any } = placeMarkers(items, { groupSamePlace: true, onClick: (it) => {
       applyItemFocus(it.id);
-      document.getElementById("card-" + it.id)?.scrollIntoView({ block: "start", behavior: "smooth" });
+      document.getElementById("card-" + (it._arrivalOf || it.id))?.scrollIntoView({ block: "start", behavior: "smooth" });
     } });
     drawRoute(withoutFarFlights(items), dc.base, {});
     // 폴링 등으로 다시 그려져도 보던 지점을 유지하고, 다른 날로 넘어갔으면 강조를 푼다.
@@ -1390,6 +1419,17 @@ function itemEmoji(item) {
   return cat.emoji;
 }
 
+// 이동 일정의 시간: 도착 시간이 있으면 "19:00 → 21:39"로 보인다.
+function timeRangeText(item) {
+  const a = fmtTime(item.start_time), b = fmtTime(item.arrive_time);
+  return a && b ? `${a} → ${b}` : a || (b ? `→ ${b}` : "");
+}
+function arrivalLineHtml(item) {
+  if (!item.to_place_name) return "";
+  const pin = hasArrival(item) ? "" : ' <span class="arr-nopin">위치 없음</span>';
+  return `<div class="item-arrival">🏁 도착 · ${escapeHtml(item.to_place_name)}${item.arrive_time ? ` <b>${fmtTime(item.arrive_time)}</b>` : ""}${pin}</div>`;
+}
+
 function renderItemCard(item, orderNum, conflictMin) {
   const dc = dayColor(item.day_index);
   const cat = CATEGORIES[item.category] || CATEGORIES.tour;
@@ -1402,7 +1442,7 @@ function renderItemCard(item, orderNum, conflictMin) {
   card.style.setProperty("--day-color", dc.base);
   card.id = "card-" + item.id;
   card.dataset.id = item.id;
-  const metaParts = [fmtTime(item.start_time), fmtDuration(item.duration_minutes), cat.label].filter(Boolean);
+  const metaParts = [timeRangeText(item), fmtDuration(item.duration_minutes), cat.label].filter(Boolean);
   const skipped = item.status === "skipped";
   const memoHtml = item.notes && item.notes.trim() ? `<div class="item-memo">📝 ${escapeHtml(item.notes.trim())}</div>` : "";
   const detailsHtml = bookingInfoHtml(item) + ticketsHtml(item) + memoHtml;
@@ -1422,6 +1462,7 @@ function renderItemCard(item, orderNum, conflictMin) {
         ${conflictMin ? `<span class="badge badge-conflict">⏱ 앞 일정과 ${conflictMin}분 겹침</span>` : ""}
       </div>
       <div class="meta">${metaParts.join(" · ") || "시간 미정"}${detailsHtml ? '<span class="more-caret" aria-hidden="true"></span>' : ""}</div>
+      ${arrivalLineHtml(item)}
       ${detailsHtml ? `<div class="item-details">${detailsHtml}</div>` : ""}
     </div>
     <button type="button" class="num" style="border-color:${dc.base};color:${dc.base}" aria-label="${orderNum}번 ${escapeHtml(item.place_name)} 지도에서 보기">${orderNum}</button>
@@ -1564,20 +1605,20 @@ function renderMapScreen() {
   const bounds = new google.maps.LatLngBounds();
   let any = false;
 
-  const onClick = (item) => showMiniCard(item);
+  const onClick = (item) => showMiniCard(baseItemOf(item));
 
   if (A.mapFilter === 0) {
     for (let d = 1; d <= daysCount(); d++) {
       const items = itemsForDay(d);
       const r = placeMarkers(items, { opacity: 0.85, onClick });
-      if (r.any) { any = true; bounds.union ? bounds.union(r.bounds) : withoutFarFlights(items).forEach((i) => i.lat != null && bounds.extend({ lat: i.lat, lng: i.lng })); }
+      if (r.any) { any = true; bounds.union ? bounds.union(r.bounds) : expandArrivals(withoutFarFlights(items)).forEach((i) => i.lat != null && bounds.extend({ lat: i.lat, lng: i.lng })); }
       drawRoute(withoutFarFlights(items), dayColor(d).base, { opacity: 0.8 });
     }
   } else {
     const items = itemsForDay(A.mapFilter);
     const r = placeMarkers(items, { onClick });
     any = r.any;
-    withoutFarFlights(items).forEach((i) => i.lat != null && bounds.extend({ lat: i.lat, lng: i.lng }));
+    expandArrivals(withoutFarFlights(items)).forEach((i) => i.lat != null && bounds.extend({ lat: i.lat, lng: i.lng }));
     drawRoute(withoutFarFlights(items), dayColor(A.mapFilter).base, { withLabels: true });
   }
   if (any) A.map.fitBounds(bounds, 50);
@@ -1606,7 +1647,8 @@ function showMiniCard(item) {
     <div class="photo">photo</div>
     <div style="flex:1;min-width:0">
       <div style="display:flex;align-items:center;gap:6px"><span style="font-weight:800;font-size:14px">${escapeHtml(item.place_name)}</span><span style="font-size:14px">${cat.emoji}</span></div>
-      <div style="font-size:11.5px;color:var(--text-muted);margin-top:2px">Day ${item.day_index} · ${fmtTime(item.start_time) || "시간 미정"}${item.duration_minutes ? " · " + fmtDuration(item.duration_minutes) : ""}</div>
+      <div style="font-size:11.5px;color:var(--text-muted);margin-top:2px">Day ${item.day_index} · ${timeRangeText(item) || "시간 미정"}${item.duration_minutes ? " · " + fmtDuration(item.duration_minutes) : ""}</div>
+      ${arrivalLineHtml(item)}
       ${item.notes && item.notes.trim() ? `<div class="item-memo" style="margin-top:4px">📝 ${escapeHtml(item.notes.trim())}</div>` : ""}
       <div style="display:flex;align-items:center;gap:6px;margin-top:6px">
         <span class="status-pill" style="background:${stBg};color:${stFg}">${stLabel}</span>
@@ -1713,7 +1755,10 @@ function renderTodayScreen() {
 function prevPlaceOf(item) {
   const list = itemsForDay(item.day_index);
   const idx = list.findIndex((i) => i.id === item.id);
-  for (let k = idx - 1; k >= 0; k--) if (list[k].lat != null && list[k].lng != null) return list[k];
+  for (let k = idx - 1; k >= 0; k--) {
+    if (hasArrival(list[k])) return arrivalPoint(list[k]); // 열차를 타고 왔으면 도착역에서 출발한다
+    if (list[k].lat != null && list[k].lng != null) return list[k];
+  }
   return null;
 }
 function navLinkHtml(item, className, text = "🧭 길찾기") {
@@ -1755,7 +1800,8 @@ function renderTimelineCard(item, dc, isNext, preview = false) {
             <span class="pname" style="${skipped ? "text-decoration:line-through;color:var(--text-placeholder)" : ""}">${escapeHtml(item.place_name)}</span>
             ${item.is_added ? '<span class="badge badge-added">즉흥</span>' : ""}
           </div>
-          <div class="meta">${[fmtTime(item.start_time), fmtDuration(item.duration_minutes), cat.label].filter(Boolean).join(" · ") || "시간 미정"}</div>
+          <div class="meta">${[timeRangeText(item), fmtDuration(item.duration_minutes), cat.label].filter(Boolean).join(" · ") || "시간 미정"}</div>
+          ${arrivalLineHtml(item)}
           ${bookingInfoHtml(item)}
           ${ticketsHtml(item)}
           ${item.notes && item.notes.trim() ? `<div class="item-memo">📝 ${escapeHtml(item.notes.trim())}</div>` : ""}
@@ -2818,6 +2864,18 @@ function openPlaceFormSheet({ mode, dayIndex, item, added = false }) {
           <input type="number" min="0" step="10" class="field-input" id="placeDurInput" placeholder="예: 90" value="${isEdit && item.duration_minutes ? item.duration_minutes : ""}">
         </div>
       </div>
+      <div id="placeArrivalBox" class="arrival-box">
+        <div class="field-label">🏁 도착지 <span style="color:var(--text-disabled);font-weight:500">(열차·버스 등 · 위 장소는 출발지)</span></div>
+        <div style="display:flex;gap:10px">
+          <div style="flex:2">
+            <input class="field-input" id="placeToInput" placeholder="예: 세비야 산타 후스타역" value="${isEdit ? escapeHtml(item.to_place_name || "") : ""}">
+            <div class="field-hint" id="placeToHint"></div>
+          </div>
+          <div style="flex:1">
+            <input type="time" class="field-input" id="placeArriveInput" aria-label="도착 시간" value="${isEdit ? fmtTime(item.arrive_time) : ""}">
+          </div>
+        </div>
+      </div>
       <div>
         <div class="field-label">메모 <span style="color:var(--text-disabled);font-weight:500">(선택)</span></div>
         <textarea class="field-input" id="placeNotesInput" rows="2" style="resize:vertical">${isEdit ? escapeHtml(item.notes || "") : ""}</textarea>
@@ -2885,6 +2943,44 @@ function openPlaceFormSheet({ mode, dayIndex, item, added = false }) {
     });
   }
 
+  // 도착지(교통 카테고리만). 장소 입력과 같은 규칙: 검색 목록에서 골라야 좌표가 붙는다.
+  let toPicked = isEdit && item.to_place_name
+    ? { name: item.to_place_name, address: item.to_address || "", lat: item.to_lat, lng: item.to_lng }
+    : { name: "", address: "", lat: null, lng: null };
+  let toPinnedName = toPicked.lat != null ? toPicked.name : "";
+  const toInput = el("placeToInput");
+  const toHint = el("placeToHint");
+  function renderToHint() {
+    const has = toPicked.lat != null;
+    toHint.textContent = !toInput.value.trim() ? "" : has ? "📍 도착 위치가 지정됐어요" : "검색 목록에서 골라야 지도에 표시돼요";
+    toHint.classList.toggle("ok", has);
+  }
+  function syncArrivalBox() {
+    el("placeArrivalBox").hidden = el("placeCatSelect").value !== "transit";
+  }
+  renderToHint();
+  syncArrivalBox();
+  el("placeCatSelect").addEventListener("change", syncArrivalBox);
+  toInput.addEventListener("input", () => {
+    toPicked.name = toInput.value;
+    if (toPicked.lat != null && toInput.value.trim() !== toPinnedName.trim()) {
+      toPicked.address = ""; toPicked.lat = null; toPicked.lng = null;
+      toPinnedName = "";
+    }
+    renderToHint();
+  });
+  if (mapsReady()) {
+    const toAc = new google.maps.places.Autocomplete(toInput, { fields: ["name", "formatted_address", "geometry"] });
+    toAc.addListener("place_changed", () => {
+      const place = toAc.getPlace();
+      if (!place.geometry) return;
+      toPicked = { name: place.name || toInput.value, address: place.formatted_address || "", lat: place.geometry.location.lat(), lng: place.geometry.location.lng() };
+      toPinnedName = toPicked.name;
+      toInput.value = toPicked.name;
+      renderToHint();
+    });
+  }
+
   sheet.querySelector("#placeSheetSubmit").addEventListener("click", async () => {
     const day = +el("placeDaySelect").value;
     const name = (picked.name || input.value).trim();
@@ -2907,6 +3003,15 @@ function openPlaceFormSheet({ mode, dayIndex, item, added = false }) {
       booking_status: el("placeBookSelect").value || null,
       booking_info: el("placeBookInfo").value.trim()
     };
+    const isTransit = body.category === "transit";
+    const toName = isTransit ? (toPicked.name || toInput.value).trim() : "";
+    Object.assign(body, {
+      to_place_name: toName,
+      to_address: toName ? toPicked.address : "",
+      to_lat: toName ? toPicked.lat : null,
+      to_lng: toName ? toPicked.lng : null,
+      arrive_time: toName ? el("placeArriveInput").value || null : null
+    });
     try {
       if (isEdit) {
         await apiFetch(`/api/trips/${TRIP_CODE}/items/${item.id}`, { method: "PUT", body: JSON.stringify(body) });
