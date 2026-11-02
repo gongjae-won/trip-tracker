@@ -583,7 +583,7 @@ function hasArrival(item) {
 }
 function arrivalPoint(item) {
   return {
-    ...item, id: item.id + ARRIVAL_SUFFIX, _arrivalOf: item.id, _rail: isRailItem(item),
+    ...item, id: item.id + ARRIVAL_SUFFIX, _arrivalOf: item.id, _rail: isRailItem(item), _bus: isBusItem(item),
     place_name: item.to_place_name, address: item.to_address, lat: item.to_lat, lng: item.to_lng,
     start_time: item.arrive_time, duration_minutes: null
   };
@@ -795,13 +795,18 @@ function chunkRoutePoints(pts) {
 const _routeCache = new Map();
 const ROUTE_CACHE_MAX = 60;
 function routeCacheKey(pts) {
-  return pts.map((p) => p.lat.toFixed(5) + "," + p.lng.toFixed(5) + (isRailItem(p) ? "r" : "") + (p._arrivalOf ? "a" : "")).join(";");
+  return pts.map((p) => p.lat.toFixed(5) + "," + p.lng.toFixed(5) + (isRailItem(p) ? "r" : "") + (p._arrivalOf ? "a" : "") + (isBusItem(p) ? "b" : "")).join(";");
 }
 
 // 직선거리 1.5km(도보 약 20분) 미만 구간은 도보로 그린다. 예전엔 전부 DRIVING이라 그라나다 구시가지처럼
 // 걸어 다니는 동선이 일방통행·순환도로를 따라 크게 돌아가게 그려졌다.
 const WALK_MAX_KM = 1.5;
 const RAIL_MIN_KM = 20;
+// 버스·셔틀: 정해진 노선이라 구글 자동차 길찾기로 그리면 실제와 다른 길(골목 우회 등)이 나온다.
+function isBusItem(item) {
+  if (item._arrivalOf) return item._bus;
+  return item.category === "transit" && /버스|셔틀|\bbus\b|alsa/i.test(item.place_name || "") && !/택시\/버스|또는 버스/.test(item.place_name || "");
+}
 function isRailItem(item) {
   if (item._arrivalOf) return item._rail;
   return item.category === "transit" && /renfe|\bave\b|avant|alvia|열차/i.test(item.place_name || "");
@@ -809,7 +814,11 @@ function isRailItem(item) {
 function legMode(a, b) {
   const km = haversineKm(a, b);
   // 출발 → 그 일정의 도착 지점: 열차면 점선 직선, 아니면(버스·차) 도로.
-  if (b._arrivalOf && b._arrivalOf === a.id) return isRailItem(a) && km >= RAIL_MIN_KM ? "RAIL" : km < WALK_MAX_KM ? "WALKING" : "DRIVING";
+  if (b._arrivalOf && b._arrivalOf === a.id) {
+    if (isRailItem(a) && km >= RAIL_MIN_KM) return "RAIL";
+    if (isBusItem(a)) return "BUS"; // 버스는 승차 → 하차 정류장을 직선으로
+    return km < WALK_MAX_KM ? "WALKING" : "DRIVING";
+  }
   // 도착지가 따로 있는 일정 앞뒤 구간은 실제 지상 이동이라 열차로 추정하지 않는다.
   if (a._arrivalOf || hasArrival(b)) return km < WALK_MAX_KM ? "WALKING" : "DRIVING";
   // 열차는 도로로 그리면 실제와 다르므로 Directions 없이 긴 점선 직선으로 그린다.
@@ -843,7 +852,7 @@ function renderRouteResults(segments, color, opts) {
       const dashed = { strokeOpacity: 0, icons: [{ icon: { path: "M 0,-1 0,1", strokeOpacity: opacity, strokeColor: color, strokeWeight: 3.5, scale: 3 }, offset: "0", repeat: "16px" }] };
       const line = new google.maps.Polyline({
         path: seg.path, strokeColor: color, strokeWeight: 3, strokeOpacity: opacity * 0.9, map: A.map,
-        ...(walking ? dotted(2) : seg.mode === "RAIL" ? dashed : {})
+        ...(walking ? dotted(2) : seg.mode === "RAIL" ? dashed : seg.mode === "BUS" ? { strokeWeight: 6, strokeOpacity: opacity * 0.45 } : {})
       });
       A.mapRenderers.push(line);
       return;
@@ -899,7 +908,7 @@ async function drawRoute(items, color, opts = {}) {
   let anyFailed = false;
   const segments = await Promise.all(jobs.map(async ({ mode, chunk }) => {
     const path = chunk.map((p) => ({ lat: p.lat, lng: p.lng }));
-    if (mode === "RAIL") return { mode, result: null, path };
+    if (mode === "RAIL" || mode === "BUS") return { mode, result: null, path };
     try {
       const result = await ds.route({
         origin: path[0],
@@ -1414,7 +1423,7 @@ function itemEmoji(item) {
   if (item.category !== "transit") return cat.emoji;
   const name = item.place_name || "";
   if (isRailItem(item)) return "🚆";
-  if (/버스|셔틀|\bbus\b|alsa/i.test(name) && !/택시\/버스|또는 버스/.test(name)) return "🚌";
+  if (isBusItem(item)) return "🚌";
   if (/드라이브|렌터카/.test(name)) return "🚗";
   if (/도보/.test(name)) return "🚶";
   return cat.emoji;

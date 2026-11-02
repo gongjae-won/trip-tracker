@@ -522,3 +522,4 @@ a:hover { color: #2F5FB8; text-decoration: underline; }
 .item-arrival b { color: var(--text-primary, inherit); font-weight: 800; }
 .arr-nopin { font-size: 10px; color: var(--text-placeholder); font-weight: 600; }
 .arrival-box[hidden] { display: none; }
+.route-legend .lg-bus { border-top-width: 5px; opacity: .45; }
