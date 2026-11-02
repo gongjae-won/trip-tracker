@@ -266,7 +266,8 @@ async function loadWeather() {
       }
       return out;
     }));
-    const result = Object.assign({}, ...partials);
+    // 날씨 서비스가 일시적으로 실패한 날짜는 이전에 받아 둔 값을 그대로 둔다(빈 값으로 덮어 화면·캐시가 지워지지 않게).
+    const result = Object.assign({}, A.weatherByDate || {}, ...partials);
     A.weatherByDate = result;
     try { localStorage.setItem(cacheKey, JSON.stringify({ t: Date.now(), data: result })); } catch (_) {}
     renderCurrentScreen();
@@ -398,7 +399,8 @@ function stateSignature(s) {
     return JSON.stringify({
       t: s.trip,
       p: (s.participants || []).map((x) => [x.id, x.name, x.color]),
-      i: (s.items || []).map((x) => [x.id, x.day_index, x.sort_order, x.place_name, x.category, x.start_time, x.duration_minutes, x.notes, x.status, x.rating, (x.checkins || []).length, x.booking_status, x.booking_info, x.hours ? x.hours.at : null, (x.tickets || []).map((t) => t.id).join()]),
+      i: (s.items || []).map((x) => [x.id, x.day_index, x.sort_order, x.place_name, x.category, x.start_time, x.duration_minutes, x.notes, x.status, x.rating,
+        x.address, x.lat, x.lng, x.is_ai, x.to_place_name, x.to_lat, x.to_lng, x.arrive_time, (x.checkins || []).length, x.booking_status, x.booking_info, x.hours ? x.hours.at : null, (x.tickets || []).map((t) => t.id).join()]),
       e: (s.expenses || []).map((x) => [x.id, x.title, x.amount, x.category, x.spent_on]),
       c: (s.candidates || []).map((x) => [x.id, x.place_name, x.category, x.notes, x.lat, x.lng]),
       k: (s.checklist || []).map((x) => [x.id, x.section, x.title, x.note, x.done, x.done_by])
@@ -3519,7 +3521,7 @@ function openAiEditSheet() {
       const t = A.tripState.trip;
       const itinerary = A.tripState.items
         .filter((i) => i.category !== "stay" && i.category !== "move")
-        .map((i) => ({ id: i.id, day: i.day_index, name: i.place_name, category: i.category, start_time: fmtTime(i.start_time), notes: i.notes || "" }));
+        .map((i) => ({ id: i.id, day: i.day_index, name: i.place_name, category: i.category, start_time: fmtTime(i.start_time), notes: i.notes || "", ...(i.to_place_name ? { to_name: i.to_place_name, arrive_time: fmtTime(i.arrive_time) } : {}) }));
       const { operations } = await apiFetch("/api/itinerary/edit", {
         method: "POST",
         body: JSON.stringify({ city: t.city, country: t.country, days: daysCount(), start_date: t.start_date, request_text: reqText, itinerary })
@@ -3535,10 +3537,12 @@ function openAiEditSheet() {
       await loadGoogleMaps().catch(() => {});
       const placeOps = operations.filter((op) => (op.action === "add" || op.action === "update") && op.name);
       if (placeOps.length && mapsReady()) {
-        const locs = await resolvePlaces(placeOps, { city: t.city, country: t.country });
+        const ctx = { city: t.city, country: t.country };
+        const [locs, arrs] = await Promise.all([resolvePlaces(placeOps, ctx), resolveArrivals(placeOps, ctx)]);
         placeOps.forEach((op, i) => {
           const loc = locs[i];
           if (loc) { op._lat = loc.lat; op._lng = loc.lng; op._address = loc.address; }
+          if (arrs[i]) op._arrival = arrs[i];
         });
       }
       closeSheet();
@@ -3649,7 +3653,8 @@ async function applyAiOps(operations) {
         category: op.category || "tour", place_name: op.name || "새 장소",
         address: op._address || "", lat: op._lat ?? null, lng: op._lng ?? null,
         start_time: op.start_time || null, duration_minutes: op.duration_minutes || null,
-        notes: op.notes || "", is_ai: true
+        notes: op.notes || "", is_ai: true,
+        ...arrivalBody(op._arrival, op.arrive_time)
       };
       await apiFetch(`/api/trips/${TRIP_CODE}/items`, { method: "POST", body: JSON.stringify(body) });
     } else if (op.action === "update") {
@@ -3661,6 +3666,7 @@ async function applyAiOps(operations) {
       if (op.start_time) body.start_time = op.start_time;
       if (op.duration_minutes != null) body.duration_minutes = op.duration_minutes;
       if (op.notes != null) body.notes = op.notes;
+      if (op._arrival) Object.assign(body, arrivalBody(op._arrival, op.arrive_time));
       await apiFetch(`/api/trips/${TRIP_CODE}/items/${op.target_id}`, { method: "PUT", body: JSON.stringify(body) });
     }
   }

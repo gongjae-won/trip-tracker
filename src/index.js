@@ -331,7 +331,7 @@ async function generateAndSaveItinerary(trip, { city, country, style, requestTex
   }
   if (flatItems.length === 0) return;
 
-  const locs = await resolvePlaces(flatItems, { city, country });
+  const [locs, arrs] = await Promise.all([resolvePlaces(flatItems, { city, country }), resolveArrivals(flatItems, { city, country })]);
   const resolved = flatItems.map((it, idx) => {
     const loc = locs[idx];
     const d = new Date(state.start + "T00:00:00");
@@ -343,7 +343,8 @@ async function generateAndSaveItinerary(trip, { city, country, style, requestTex
       lat: loc?.lat ?? null, lng: loc?.lng ?? null,
       start_time: it.start_time || null, duration_minutes: it.duration_minutes || null,
       notes: it.notes || "",
-      booking_status: it.reservation_needed ? "needed" : null
+      booking_status: it.reservation_needed ? "needed" : null,
+      ...arrivalBody(arrs[idx], it.arrive_time)
     };
   });
 

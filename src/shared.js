@@ -214,6 +214,23 @@ async function resolvePlaces(places, { city, country }) {
   return out;
 }
 
+// AI가 준 이동 일정의 도착지(to_name/to_city/to_search_query)를 좌표로 바꾼다. 도착지가 없는 항목은 null.
+async function resolveArrivals(list, ctx) {
+  const idx = [], places = [];
+  list.forEach((p, i) => {
+    if (p.category === "transit" && p.to_name) { idx.push(i); places.push({ name: p.to_name, city: p.to_city, search_query: p.to_search_query }); }
+  });
+  const out = new Array(list.length).fill(null);
+  if (!places.length) return out;
+  const locs = await resolvePlaces(places, ctx);
+  idx.forEach((i, k) => { out[i] = { name: list[i].to_name, ...(locs[k] || {}) }; });
+  return out;
+}
+function arrivalBody(arr, arriveTime) {
+  if (!arr) return {};
+  return { to_place_name: arr.name, to_address: arr.address || "", to_lat: arr.lat ?? null, to_lng: arr.lng ?? null, arrive_time: arriveTime || null };
+}
+
 // 구글 영업시간. 장소명+좌표로 place_id를 찾고 opening_hours를 받는다. date(YYYY-MM-DD)/time(HH:MM)을
 // 주면 그 시각(장소 현지 시간 기준)에 영업 중인지도 판정한다. 공휴일 특별 영업은 날짜가 가까워야 반영된다.
 // 반환: null(못 찾음) | { weekdayText:[...], openAt:true|false|null, status }
@@ -415,6 +432,9 @@ async function fetchClimateNormals(lat, lng, dates) {
     const c = JSON.parse(localStorage.getItem(key) || "null");
     if (c && Date.now() - c.t < 30 * 86400000) return c.data;
   } catch (_) {}
+  // 서비스가 과부하(503)·한도 초과(429)면 잠시 다시 부르지 않는다(화면을 열 때마다 요청이 몰리지 않게).
+  const failKey = "tf_clim_fail";
+  try { if (Date.now() - (+localStorage.getItem(failKey) || 0) < 30 * 60000) return {}; } catch (_) {}
   // 2/29처럼 다른 해에 없는 날짜는 2/28로 당긴다.
   const shift = (d, k) => {
     const y = +d.slice(0, 4) - k;
@@ -423,23 +443,26 @@ async function fetchClimateNormals(lat, lng, dates) {
   };
   const thisYear = new Date().getFullYear();
   const back = Math.max(1, +start.slice(0, 4) - thisYear + 1); // 올해 날짜는 아직 실측이 없을 수 있어 작년부터
+  // 예전엔 4개 연도를 따로 4번 불렀다(장소 5곳이면 20회). 4년 전 시작일~작년 종료일을 한 번에 받아 필요한 날짜만 고른다.
+  const wanted = new Set(dates.map((d) => (d.slice(5) === "02-29" ? "02-28" : d.slice(5))));
   const byMd = {}; // 'MM-DD' -> [{tmax,tmin,rain}]
-  await Promise.all([0, 1, 2, 3].map(async (i) => {
-    const k = back + i;
-    try {
-      const url = `https://archive-api.open-meteo.com/v1/archive?latitude=${lat}&longitude=${lng}` +
-        `&start_date=${shift(start, k)}&end_date=${shift(end, k)}` +
-        `&daily=temperature_2m_max,temperature_2m_min,precipitation_sum&timezone=auto`;
-      const d = (await (await fetch(url)).json()).daily;
-      if (!d || !d.time) return;
-      d.time.forEach((t, j) => {
-        if (d.temperature_2m_max[j] == null) return;
-        (byMd[t.slice(5)] = byMd[t.slice(5)] || []).push({
-          tmax: d.temperature_2m_max[j], tmin: d.temperature_2m_min[j], rain: d.precipitation_sum[j] || 0
-        });
-      });
-    } catch (_) {}
-  }));
+  try {
+    const url = `https://archive-api.open-meteo.com/v1/archive?latitude=${lat}&longitude=${lng}` +
+      `&start_date=${shift(start, back + 3)}&end_date=${shift(end, back)}` +
+      `&daily=temperature_2m_max,temperature_2m_min,precipitation_sum&timezone=auto`;
+    const res = await fetch(url);
+    if (!res.ok) {
+      if (res.status === 503 || res.status === 429) try { localStorage.setItem(failKey, String(Date.now())); } catch (_) {}
+      return {};
+    }
+    const d = (await res.json()).daily;
+    if (!d || !d.time) return {};
+    d.time.forEach((t, j) => {
+      const md = t.slice(5);
+      if (!wanted.has(md) || d.temperature_2m_max[j] == null) return;
+      (byMd[md] = byMd[md] || []).push({ tmax: d.temperature_2m_max[j], tmin: d.temperature_2m_min[j], rain: d.precipitation_sum[j] || 0 });
+    });
+  } catch (_) { return {}; }
   const out = {};
   for (const date of dates) {
     const md = date.slice(5) === "02-29" ? "02-28" : date.slice(5);

@@ -148,6 +148,8 @@ async function findTripByCode(code) {
 }
 
 async function loadTripState(trip, { forRead = false, cid = "" } = {}) {
+  // 이 기기의 참여자 조회도 다른 쿼리와 같이 출발시킨다(예전엔 전부 끝난 뒤 한 번 더 왕복했다).
+  const mePromise = cid && !forRead ? getParticipant(trip.id, cid).catch(() => null) : Promise.resolve(null);
   // 예전엔 items를 먼저 받고 그 id들로 checkins를 2차 조회했다(순차 왕복 2단계). Railway(싱가포르)↔
   // Supabase(서울) 왕복이 매 단계 지연이라, checkins를 items 쿼리에 중첩(embed)해 한 번에 받아온다.
   // 이제 participants/items(+checkins)/expenses 세 쿼리가 전부 병렬 1단계로 끝난다.
@@ -215,7 +217,7 @@ async function loadTripState(trip, { forRead = false, cid = "" } = {}) {
     // 준비물 메모에도 예약번호가 들어갈 수 있어 읽기 전용에는 항목 이름과 체크 상태만 준다.
     checklist: forRead ? (checklist || []).map((c) => ({ ...c, note: "" })) : checklist || [],
     // 이 기기가 누구인지. 기기 id(client_id)는 다른 참여자에게 노출하지 않고 본인 것만 서버가 풀어준다.
-    me_id: cid && !forRead ? (await getParticipant(trip.id, cid))?.id || null : null
+    me_id: (await mePromise)?.id || null
   };
 }
 
@@ -356,7 +358,9 @@ const PLACE_RULES =
   "각 장소에는 city(그 장소가 실제로 있는 도시명, 한국어)와 search_query(구글 지도에서 정확히 찾히도록 현지 공식 명칭 + 도시명, " +
   "예: 'Alhambra Granada', 'Mercado de Triana Sevilla')를 반드시 채워. 여행지가 '스페인 남부'처럼 넓은 지역이거나 요청에 여러 도시가 " +
   "나오면 도시별로 묶어 지리적으로 자연스러운 순서로 돌고, 도시를 옮기는 날에는 category=transit 항목을 넣어 " +
-  "(name 예: '세비야 → 그라나다 (ALSA 버스)', city=출발 도시, search_query=출발 역/터미널의 현지 명칭, duration_minutes=실제 소요시간). " +
+  "(name 예: '세비야 → 그라나다 (ALSA 버스)', city=출발 도시, search_query=출발 역/터미널의 현지 명칭, duration_minutes=실제 소요시간, " +
+  "to_name=도착 역/정류장 이름(한국어), to_city=도착 도시, to_search_query=도착 역/정류장의 현지 명칭 + 도시명, arrive_time=도착 시각). " +
+  "도시 안에서 버스·트램을 타는 이동도 transit으로 넣고 같은 방식으로 출발·도착 정류장을 채워. 택시·도보는 도착지를 비워. " +
   "dates의 날짜·요일을 확인해서 공휴일(예: 12/25, 1/1)과 그 전날 오후·저녁, 요일별 정기휴무(예: 월요일 휴관 박물관)에 닫는 곳은 피하고, " +
   "계절의 일몰 시각을 고려해 야외 관광은 해 있을 때 배치해. 사전 예약이 필수인 곳(예: 알함브라)은 notes에 '사전 예약 필수'라고 적어.";
 
@@ -596,7 +600,11 @@ app.post("/api/itinerary/generate", async (req, res) => {
                         start_time: { type: "string", description: "HH:MM, 24시간제" },
                         duration_minutes: { type: "integer" },
                         notes: { type: "string" },
-                        reservation_needed: { type: "boolean", description: "입장권·공연·인기 식당처럼 사전 예약/예매가 필요하면 true" }
+                        reservation_needed: { type: "boolean", description: "입장권·공연·인기 식당처럼 사전 예약/예매가 필요하면 true" },
+                        to_name: { type: "string", description: "transit일 때 도착 역/정류장 이름(한국어)" },
+                        to_city: { type: "string", description: "transit일 때 도착 도시(한국어)" },
+                        to_search_query: { type: "string", description: "transit일 때 도착 역/정류장의 현지 명칭 + 도시명" },
+                        arrive_time: { type: "string", description: "transit일 때 도착 시각 HH:MM" }
                       },
                       required: ["name", "city", "search_query", "category", "start_time"]
                     }
@@ -677,6 +685,10 @@ app.post("/api/itinerary/edit", async (req, res) => {
                   start_time: { type: "string", description: "HH:MM, 24시간제" },
                   duration_minutes: { type: "integer" },
                   notes: { type: "string" },
+                  to_name: { type: "string", description: "transit일 때 도착 역/정류장 이름(한국어). 택시·도보는 비움" },
+                  to_city: { type: "string", description: "transit일 때 도착 도시(한국어)" },
+                  to_search_query: { type: "string", description: "transit일 때 도착 역/정류장의 현지 명칭 + 도시명" },
+                  arrive_time: { type: "string", description: "transit일 때 도착 시각 HH:MM" },
                   reason: { type: "string", description: "이 변경을 한 이유(한국어 한 줄)" }
                 },
                 required: ["action", "reason"]
