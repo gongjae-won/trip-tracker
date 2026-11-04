@@ -400,7 +400,7 @@ function stateSignature(s) {
       t: s.trip,
       p: (s.participants || []).map((x) => [x.id, x.name, x.color]),
       i: (s.items || []).map((x) => [x.id, x.day_index, x.sort_order, x.place_name, x.category, x.start_time, x.duration_minutes, x.notes, x.status, x.rating,
-        x.address, x.lat, x.lng, x.is_ai, x.to_place_name, x.to_lat, x.to_lng, x.arrive_time, (x.checkins || []).length, x.booking_status, x.booking_info, x.hours ? x.hours.at : null, (x.tickets || []).map((t) => t.id).join()]),
+        x.address, x.lat, x.lng, x.is_ai, x.to_place_name, x.to_lat, x.to_lng, x.arrive_time, JSON.stringify(x.stops || null), (x.checkins || []).length, x.booking_status, x.booking_info, x.hours ? x.hours.at : null, (x.tickets || []).map((t) => t.id).join()]),
       e: (s.expenses || []).map((x) => [x.id, x.title, x.amount, x.category, x.spent_on]),
       c: (s.candidates || []).map((x) => [x.id, x.place_name, x.category, x.notes, x.lat, x.lng]),
       k: (s.checklist || []).map((x) => [x.id, x.section, x.title, x.note, x.done, x.done_by])
@@ -571,6 +571,7 @@ function iconForItem(item, orderNum) {
   const color = dayColor(item.day_index).base;
   if (item.category === "stay") return stayPinUrl();
   if (item._arrivalOf) return pinIconUrl({ color: item.status === "skipped" ? "#CFCBC2" : color, text: String(orderNum), shape: "arrival" });
+  if (item._stopOf) return stopPinIcon(item, orderNum).url;
   if (item.category === "move") return pinIconUrl({ color: "#B7B1A2", shape: "stay", icon: "plane", iconColor: "#4B4637" });
   if (item.is_added) return pinIconUrl({ color, text: "✦", shape: "added" });
   if (item.status === "visited") return pinIconUrl({ color, text: "✓", shape: "visited" });
@@ -590,11 +591,43 @@ function arrivalPoint(item) {
     start_time: item.arrive_time, duration_minutes: null
   };
 }
+// 투어처럼 한 일정 안에서 여러 곳을 들르는 경우(stops: [{name, address, lat, lng}]) 코스 지점을
+// 가짜 항목(id에 ':s1', _stopOf=원래 id, _stopNo=1..)으로 펼쳐 작은 "2-1" 핀과 도보 경로로 그린다.
+const STOP_SUFFIX = ":s";
+function itemStops(item) {
+  return Array.isArray(item.stops) ? item.stops.filter((st) => st && st.name) : [];
+}
+function stopPoints(item) {
+  return itemStops(item).map((st, k) => ({
+    ...item, id: item.id + STOP_SUFFIX + (k + 1), _stopOf: item.id, _stopNo: k + 1,
+    place_name: st.name, address: st.address || null, lat: st.lat ?? null, lng: st.lng ?? null,
+    start_time: null, duration_minutes: null, stops: null,
+    to_place_name: null, to_address: null, to_lat: null, to_lng: null, arrive_time: null
+  }));
+}
 function expandArrivals(items) {
-  return items.flatMap((i) => (hasArrival(i) ? [i, arrivalPoint(i)] : [i]));
+  return items.flatMap((i) => [i, ...stopPoints(i), ...(hasArrival(i) ? [arrivalPoint(i)] : [])]);
+}
+function parentIdOf(item) {
+  return item._arrivalOf || item._stopOf || item.id;
+}
+function pinLabel(item, orderNum) {
+  return item._stopOf ? `${orderNum}-${item._stopNo}` : String(orderNum);
+}
+// 코스 지점 핀: 본 일정 핀보다 작은 알약 모양, 흰 바탕에 그날 색 글자.
+function stopPinIcon(item, orderNum, focused) {
+  const color = item.status === "skipped" ? "#CFCBC2" : dayColor(item.day_index).base;
+  const text = pinLabel(item, orderNum);
+  const w = 12 + text.length * 6.2, h = 20;
+  const svg = focused
+    ? `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}"><rect x="1" y="1" width="${w - 2}" height="${h - 2}" rx="9" fill="${color}" stroke="#fff" stroke-width="2"/><text x="${w / 2}" y="13.8" text-anchor="middle" font-family="Arial,sans-serif" font-size="9.5" font-weight="800" fill="#fff">${text}</text></svg>`
+    : `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}"><rect x="1" y="1" width="${w - 2}" height="${h - 2}" rx="9" fill="#fff" stroke="${color}" stroke-width="2"/><text x="${w / 2}" y="13.8" text-anchor="middle" font-family="Arial,sans-serif" font-size="9.5" font-weight="800" fill="${color}">${text}</text></svg>`;
+  const k = focused ? 1.6 : 1;
+  return { url: "data:image/svg+xml;charset=UTF-8," + encodeURIComponent(svg), w: w * k, h: h * k };
 }
 function baseItemOf(item) {
-  return item._arrivalOf ? A.tripState.items.find((i) => i.id === item._arrivalOf) || item : item;
+  const pid = item._arrivalOf || item._stopOf;
+  return pid ? A.tripState.items.find((i) => i.id === pid) || item : item;
 }
 function withoutFarFlights(items) {
   const far = farFlightIds(items);
@@ -621,19 +654,22 @@ function placeMarkers(items, opts = {}) {
   const hide = farFlightIds(items);
   const nums = new Map(items.map((it, idx) => [it.id, idx + 1]));
   expandArrivals(items).forEach((item) => {
-    const orderNum = nums.get(item._arrivalOf || item.id);
+    const orderNum = nums.get(parentIdOf(item));
     if (item.lat == null || item.lng == null || hide.has(item.id)) return;
     any = true;
     const pos = { lat: item.lat, lng: item.lng };
     bounds.extend(pos);
     const isStay = item.category === "stay";
     const size = isStay ? STAY_PIN_SIZE : 30;
+    const stopIcon = item._stopOf ? stopPinIcon(item, orderNum) : null;
     const baseZ = isStay ? google.maps.Marker.MAX_ZINDEX : undefined; // 다른 핀에 가려지지 않게 위로 올린다
     const marker = new google.maps.Marker({
       position: pos,
       map: A.map,
-      title: item._arrivalOf ? `${orderNum}번 도착 · ${item.place_name}` : item.place_name,
-      icon: { url: iconForItem(item, orderNum), scaledSize: new google.maps.Size(size, size), anchor: new google.maps.Point(size / 2, size / 2) },
+      title: item._arrivalOf ? `${orderNum}번 도착 · ${item.place_name}` : item._stopOf ? `${pinLabel(item, orderNum)} 코스 · ${item.place_name}` : item.place_name,
+      icon: stopIcon
+        ? { url: stopIcon.url, scaledSize: new google.maps.Size(stopIcon.w, stopIcon.h), anchor: new google.maps.Point(stopIcon.w / 2, stopIcon.h / 2) }
+        : { url: iconForItem(item, orderNum), scaledSize: new google.maps.Size(size, size), anchor: new google.maps.Point(size / 2, size / 2) },
       opacity: opts.opacity || 1,
       zIndex: baseZ
     });
@@ -655,7 +691,7 @@ function groupSamePlaceMarkers() {
   });
   groups.forEach((entries) => {
     if (entries.length < 2) return;
-    const nums = entries.map((e) => e.orderNum);
+    const nums = entries.map((e) => pinLabel(e.item, e.orderNum));
     const text = nums.slice(0, 2).join("·") + (nums.length > 2 ? "+" : "");
     // 숙소가 묶이면 번호만 남아 숙소 표시가 사라지므로, 집 도형을 함께 그린 어두운 핀으로 만든다.
     const hasStay = entries.some((e) => e.item.category === "stay");
@@ -683,7 +719,13 @@ function groupSamePlaceMarkers() {
 const FOCUS_ZOOM = 15;
 function setMarkerLook(entry, focused) {
   const { marker, item, orderNum } = entry;
-  if (focused) {
+  if (focused && item._stopOf) {
+    const ic = stopPinIcon(item, orderNum, true);
+    marker.setIcon({ url: ic.url, scaledSize: new google.maps.Size(ic.w, ic.h), anchor: new google.maps.Point(ic.w / 2, ic.h / 2) });
+    marker.setVisible(true);
+    marker.setZIndex(google.maps.Marker.MAX_ZINDEX + 1);
+    entry.groupHead?.marker.setVisible(false);
+  } else if (focused) {
     const auto = item.category === "stay" || item.category === "move";
     const url = auto || item._arrivalOf ? iconForItem(item, orderNum) : pinIconUrl({ color: dayColor(item.day_index).base, text: String(orderNum), shape: "visited" });
     marker.setIcon({ url, scaledSize: new google.maps.Size(44, 44), anchor: new google.maps.Point(22, 22) });
@@ -705,7 +747,7 @@ function applyItemFocus(id) {
   A.focusItemId = id;
   const next = A.mapMarkerById.get(id);
   if (next) setMarkerLook(next, true);
-  if (id) document.getElementById("card-" + (next?.item._arrivalOf || id))?.classList.add("item-focused");
+  if (id) document.getElementById("card-" + (next ? parentIdOf(next.item) : id))?.classList.add("item-focused");
   const fitBtn = document.getElementById("mapFitBtn");
   if (fitBtn) fitBtn.hidden = !id;
   updateMapStepper();
@@ -745,7 +787,7 @@ function updateMapStepper() {
   const i = entries.findIndex((e) => e.item.id === A.focusItemId);
   box.hidden = i < 0;
   if (i < 0) return;
-  el("mapStepLabel").textContent = `${entries[i].orderNum}번${entries[i].item._arrivalOf ? " 도착" : ""} · ${i + 1}/${entries.length}`;
+  el("mapStepLabel").textContent = `${pinLabel(entries[i].item, entries[i].orderNum)}번${entries[i].item._arrivalOf ? " 도착" : entries[i].item._stopOf ? " 코스" : ""} · ${i + 1}/${entries.length}`;
   el("mapPrevBtn").disabled = i === 0;
   el("mapNextBtn").disabled = i === entries.length - 1;
 }
@@ -754,7 +796,7 @@ function stepMapFocus(delta) {
   const next = entries[entries.findIndex((e) => e.item.id === A.focusItemId) + delta];
   if (!next) return;
   focusAndPan(next.item);
-  document.getElementById("card-" + (next.item._arrivalOf || next.item.id))?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  document.getElementById("card-" + parentIdOf(next.item))?.scrollIntoView({ block: "nearest", behavior: "smooth" });
 }
 function focusAndPan(item) {
   applyItemFocus(item.id);
@@ -797,7 +839,7 @@ function chunkRoutePoints(pts) {
 const _routeCache = new Map();
 const ROUTE_CACHE_MAX = 60;
 function routeCacheKey(pts) {
-  return pts.map((p) => p.lat.toFixed(5) + "," + p.lng.toFixed(5) + (isRailItem(p) ? "r" : "") + (p._arrivalOf ? "a" : "") + (isBusItem(p) ? "b" : "")).join(";");
+  return pts.map((p) => p.lat.toFixed(5) + "," + p.lng.toFixed(5) + (isRailItem(p) ? "r" : "") + (p._arrivalOf ? "a" : "") + (p._stopOf ? "s" : "") + (isBusItem(p) ? "b" : "")).join(";");
 }
 
 // 직선거리 1.5km(도보 약 20분) 미만 구간은 도보로 그린다. 예전엔 전부 DRIVING이라 그라나다 구시가지처럼
@@ -1368,7 +1410,7 @@ function renderEditScreen() {
   if (mapsReady()) {
     const { bounds, any } = placeMarkers(items, { groupSamePlace: true, onClick: (it) => {
       applyItemFocus(it.id);
-      document.getElementById("card-" + (it._arrivalOf || it.id))?.scrollIntoView({ block: "start", behavior: "smooth" });
+      document.getElementById("card-" + parentIdOf(it))?.scrollIntoView({ block: "start", behavior: "smooth" });
     } });
     drawRoute(withoutFarFlights(items), dc.base, {});
     // 폴링 등으로 다시 그려져도 보던 지점을 유지하고, 다른 날로 넘어갔으면 강조를 푼다.
@@ -1442,6 +1484,26 @@ function arrivalLineHtml(item) {
   return `<div class="item-arrival">🏁 도착 · ${escapeHtml(item.to_place_name)}${item.arrive_time ? ` <b>${fmtTime(item.arrive_time)}</b>` : ""}${pin}</div>`;
 }
 
+// 투어 코스: "🗺 코스 · 2-1 세비야 대학교 → 2-2 …". 지점 이름을 누르면 지도에서 그 핀을 강조한다.
+function stopsLineHtml(item, orderNum) {
+  const stops = itemStops(item);
+  if (!stops.length) return "";
+  const parts = stops.map((st, k) => {
+    const no = `${orderNum}-${k + 1}`;
+    return st.lat != null
+      ? `<button type="button" class="stop-chip" data-stop="${k + 1}"><b>${no}</b> ${escapeHtml(st.name)}</button>`
+      : `<span class="stop-chip nopin"><b>${no}</b> ${escapeHtml(st.name)}</span>`;
+  });
+  return `<div class="item-stops">🗺 코스 · ${parts.join('<span class="stop-arrow">→</span>')}</div>`;
+}
+function onStopTap(item, k) {
+  if (!mapsReady()) return;
+  const entry = A.mapMarkerById.get(item.id + STOP_SUFFIX + k);
+  if (!entry) return;
+  if (A.focusItemId === entry.item.id) { clearItemFocus(); return; }
+  focusAndPan(entry.item);
+}
+
 function renderItemCard(item, orderNum, conflictMin) {
   const dc = dayColor(item.day_index);
   const cat = CATEGORIES[item.category] || CATEGORIES.tour;
@@ -1475,6 +1537,7 @@ function renderItemCard(item, orderNum, conflictMin) {
       </div>
       <div class="meta">${metaParts.join(" · ") || "시간 미정"}${detailsHtml ? '<span class="more-caret" aria-hidden="true"></span>' : ""}</div>
       ${arrivalLineHtml(item)}
+      ${stopsLineHtml(item, orderNum)}
       ${detailsHtml ? `<div class="item-details">${detailsHtml}</div>` : ""}
     </div>
     <button type="button" class="num" style="border-color:${dc.base};color:${dc.base}" aria-label="${orderNum}번 ${escapeHtml(item.place_name)} 지도에서 보기">${orderNum}</button>
@@ -1488,6 +1551,10 @@ function renderItemCard(item, orderNum, conflictMin) {
     e.stopPropagation();
     onItemNumberTap(item);
   });
+  card.querySelectorAll(".stop-chip[data-stop]").forEach((b) => b.addEventListener("click", (e) => {
+    e.stopPropagation();
+    onStopTap(item, +b.dataset.stop);
+  }));
   if (detailsHtml) {
     const body = card.querySelector(".body");
     body.setAttribute("role", "button");

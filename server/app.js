@@ -752,6 +752,7 @@ app.post("/api/trips/:code/items/batch", async (req, res) => {
         booking_status: normBookingStatus(it.booking_status),
         booking_info: (it.booking_info || "").trim() || null,
         ...arrivalFields(it),
+        ...stopsField(it),
         is_added: false,
         is_ai: it.is_ai !== false, // 기본은 AI 생성. 사용자가 준 일정을 일괄 입력할 땐 false로 보낸다
         sort_order: maxByDay[it.day_index]
@@ -1019,6 +1020,20 @@ function arrivalFields(src) {
   };
 }
 
+// 투어 코스 지점(한 일정 안에서 들르는 곳들). [{name, address, lat, lng}] 최대 20개, 비면 null.
+function normStops(v) {
+  if (!Array.isArray(v)) return null;
+  const num = (x) => (x === null || x === undefined || x === "" || !Number.isFinite(+x) ? null : +x);
+  const out = v.slice(0, 20)
+    .map((st) => ({ name: String(st?.name || "").trim().slice(0, 120), address: String(st?.address || "").trim().slice(0, 200) || null, lat: num(st?.lat), lng: num(st?.lng) }))
+    .filter((st) => st.name);
+  return out.length ? out : null;
+}
+// stops 칸은 보낸 경우에만 넣는다(마이그레이션 015 전 서버가 먼저 배포돼도 일반 추가가 깨지지 않게).
+function stopsField(src) {
+  return src && src.stops !== undefined ? { stops: normStops(src.stops) } : {};
+}
+
 // 일정 항목 추가
 app.post("/api/trips/:code/items", async (req, res) => {
   try {
@@ -1053,6 +1068,7 @@ app.post("/api/trips/:code/items", async (req, res) => {
         lat, lng, start_time, duration_minutes, notes,
         booking_status: normBookingStatus(booking_status), booking_info: (booking_info || "").trim() || null,
         ...arrivalFields(req.body),
+        ...stopsField(req.body),
         is_added: !!is_added, is_ai: !!is_ai, sort_order: nextOrder
       })
       .select()
@@ -1229,6 +1245,7 @@ app.put("/api/trips/:code/items/:itemId", async (req, res) => {
     if (req.body.booking_info !== undefined) patch.booking_info = (req.body.booking_info || "").trim() || null;
     if (typeof req.body.is_ai === "boolean") patch.is_ai = req.body.is_ai;
     if (ARRIVAL_KEYS.some((k) => req.body[k] !== undefined)) Object.assign(patch, arrivalFields(req.body));
+    Object.assign(patch, stopsField(req.body));
     // 장소(이름/좌표)가 바뀌면 저장해둔 영업시간은 다른 장소 것이 되므로 비운다(화면이 다시 불러온다).
     if (patch.place_name !== undefined || patch.lat !== undefined || patch.lng !== undefined) patch.hours = null;
 
