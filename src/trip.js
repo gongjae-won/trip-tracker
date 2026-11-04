@@ -1462,8 +1462,13 @@ function itemBadge(item) {
 }
 
 // 교통 일정은 수단이 보이도록 아이콘을 구분한다.
+// 상품으로 예약한 가이드 투어(시내투어·알함브라 투어 등)는 깃발 아이콘으로 일반 관광지와 구분한다.
+function isGuidedTour(item) {
+  return item.category === "tour" && item.booking_status === "booked" && /투어|가이드|\btour\b/i.test(item.place_name || "");
+}
 function itemEmoji(item) {
   const cat = CATEGORIES[item.category] || CATEGORIES.tour;
+  if (isGuidedTour(item)) return "🚩";
   if (item.category !== "transit") return cat.emoji;
   const name = item.place_name || "";
   if (isRailItem(item)) return "🚆";
@@ -1496,6 +1501,16 @@ function stopsLineHtml(item, orderNum) {
   });
   return `<div class="item-stops">🗺 코스 · ${parts.join('<span class="stop-arrow">→</span>')}</div>`;
 }
+// 펼친 카드의 세부 일정: 지점별 예상 시각·소요 시간·설명.
+function stopsDetailHtml(item, orderNum) {
+  const stops = itemStops(item);
+  if (!stops.length || !stops.some((st) => st.time || st.minutes || st.note)) return "";
+  const rows = stops.map((st, k) => {
+    const meta = [st.time ? fmtTime(st.time) : "", st.minutes ? fmtDuration(st.minutes) : ""].filter(Boolean).join(" · ");
+    return `<li><b class="stop-no">${orderNum}-${k + 1}</b><div><div class="stop-name">${escapeHtml(st.name)}${meta ? ` <span class="stop-meta">${meta}</span>` : ""}</div>${st.note ? `<div class="stop-note">${escapeHtml(st.note)}</div>` : ""}</div></li>`;
+  });
+  return `<div class="item-stop-detail"><div class="stop-title">🗺 세부 일정</div><ol>${rows.join("")}</ol></div>`;
+}
 function onStopTap(item, k) {
   if (!mapsReady()) return;
   const entry = A.mapMarkerById.get(item.id + STOP_SUFFIX + k);
@@ -1516,10 +1531,10 @@ function renderItemCard(item, orderNum, conflictMin) {
   card.style.setProperty("--day-color", dc.base);
   card.id = "card-" + item.id;
   card.dataset.id = item.id;
-  const metaParts = [timeRangeText(item), fmtDuration(item.duration_minutes), cat.label].filter(Boolean);
+  const metaParts = [timeRangeText(item), fmtDuration(item.duration_minutes), isGuidedTour(item) ? "가이드 투어" : cat.label].filter(Boolean);
   const skipped = item.status === "skipped";
   const memoHtml = item.notes && item.notes.trim() ? `<div class="item-memo">📝 ${escapeHtml(item.notes.trim())}</div>` : "";
-  const detailsHtml = bookingInfoHtml(item) + ticketsHtml(item) + memoHtml;
+  const detailsHtml = stopsDetailHtml(item, orderNum) + bookingInfoHtml(item) + ticketsHtml(item) + memoHtml;
   if (detailsHtml) card.classList.add("has-details");
   if (A.expandedItems.has(item.id)) card.classList.add("expanded");
   card.innerHTML = `

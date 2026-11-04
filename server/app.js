@@ -1020,12 +1020,17 @@ function arrivalFields(src) {
   };
 }
 
-// 투어 코스 지점(한 일정 안에서 들르는 곳들). [{name, address, lat, lng}] 최대 20개, 비면 null.
+// 투어 코스 지점(한 일정 안에서 들르는 곳들). [{name, address, lat, lng, time, minutes, note}] 최대 20개, 비면 null.
 function normStops(v) {
   if (!Array.isArray(v)) return null;
   const num = (x) => (x === null || x === undefined || x === "" || !Number.isFinite(+x) ? null : +x);
   const out = v.slice(0, 20)
-    .map((st) => ({ name: String(st?.name || "").trim().slice(0, 120), address: String(st?.address || "").trim().slice(0, 200) || null, lat: num(st?.lat), lng: num(st?.lng) }))
+    .map((st) => ({
+      name: String(st?.name || "").trim().slice(0, 120), address: String(st?.address || "").trim().slice(0, 200) || null, lat: num(st?.lat), lng: num(st?.lng),
+      time: /^\d{1,2}:\d{2}/.test(st?.time || "") ? String(st.time).slice(0, 5) : null,
+      minutes: num(st?.minutes) && num(st?.minutes) > 0 ? Math.round(num(st.minutes)) : null,
+      note: String(st?.note || "").trim().slice(0, 300) || null
+    }))
     .filter((st) => st.name);
   return out.length ? out : null;
 }
