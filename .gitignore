@@ -2,3 +2,7 @@
 node_modules/
 .env
 backups/
+scripts/print/maps/
+scripts/print/*.html
+scripts/print/*.pdf
+scripts/print/trip.json
