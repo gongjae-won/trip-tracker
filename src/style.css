@@ -528,7 +528,7 @@ a:hover { color: #2F5FB8; text-decoration: underline; }
 .item-stop-detail { margin: 6px 0 8px; }
 .item-stop-detail .stop-title { font-size: 12px; font-weight: 800; margin-bottom: 4px; }
 .item-stop-detail ol { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
-.item-stop-detail li { display: grid; grid-template-columns: 30px 1fr; gap: 6px; font-size: 12px; line-height: 1.45; }
+.item-stop-detail > ol > li { display: grid; grid-template-columns: 30px 1fr; gap: 6px; font-size: 12px; line-height: 1.45; }
 .item-stop-detail .stop-no { color: var(--day-color); font-weight: 800; }
 .item-stop-detail .stop-name { font-weight: 700; }
 .item-stop-detail .stop-meta { color: var(--text-secondary); font-weight: 600; margin-left: 2px; }
@@ -536,3 +536,11 @@ a:hover { color: #2F5FB8; text-decoration: underline; }
 .arr-nopin { font-size: 10px; color: var(--text-placeholder); font-weight: 600; }
 .arrival-box[hidden] { display: none; }
 .route-legend .lg-bus { border-top-width: 5px; opacity: .45; }
+
+/* 꿀Tip: 장소 이야기 */
+.item-guide { margin: 6px 0 8px; padding: 8px 10px; border-radius: 10px; background: #FFF6DC; color: #4B4637; font-size: 12px; line-height: 1.5; }
+.item-guide ul, .stop-guide ul { margin: 4px 0 0; padding-left: 16px; }
+.item-guide li + li, .stop-guide li + li { margin-top: 3px; }
+.guide-tag { font-weight: 800; font-size: 11.5px; color: #8A6400; }
+.stop-guide { margin-top: 4px; padding: 6px 8px; border-radius: 8px; background: #FFF6DC; color: #4B4637; font-size: 11.5px; line-height: 1.5; }
+.guide-hint { color: #8A6400; font-weight: 700; }

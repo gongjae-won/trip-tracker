@@ -400,7 +400,7 @@ function stateSignature(s) {
       t: s.trip,
       p: (s.participants || []).map((x) => [x.id, x.name, x.color]),
       i: (s.items || []).map((x) => [x.id, x.day_index, x.sort_order, x.place_name, x.category, x.start_time, x.duration_minutes, x.notes, x.status, x.rating,
-        x.address, x.lat, x.lng, x.is_ai, x.to_place_name, x.to_lat, x.to_lng, x.arrive_time, JSON.stringify(x.stops || null), (x.checkins || []).length, x.booking_status, x.booking_info, x.hours ? x.hours.at : null, (x.tickets || []).map((t) => t.id).join()]),
+        x.address, x.lat, x.lng, x.is_ai, x.to_place_name, x.to_lat, x.to_lng, x.arrive_time, JSON.stringify(x.stops || null), x.guide || null, (x.checkins || []).length, x.booking_status, x.booking_info, x.hours ? x.hours.at : null, (x.tickets || []).map((t) => t.id).join()]),
       e: (s.expenses || []).map((x) => [x.id, x.title, x.amount, x.category, x.spent_on]),
       c: (s.candidates || []).map((x) => [x.id, x.place_name, x.category, x.notes, x.lat, x.lng]),
       k: (s.checklist || []).map((x) => [x.id, x.section, x.title, x.note, x.done, x.done_by])
@@ -1504,12 +1504,24 @@ function stopsLineHtml(item, orderNum) {
 // 펼친 카드의 세부 일정: 지점별 예상 시각·소요 시간·설명.
 function stopsDetailHtml(item, orderNum) {
   const stops = itemStops(item);
-  if (!stops.length || !stops.some((st) => st.time || st.minutes || st.note)) return "";
+  if (!stops.length || !stops.some((st) => st.time || st.minutes || st.note || st.guide)) return "";
   const rows = stops.map((st, k) => {
     const meta = [st.time ? fmtTime(st.time) : "", st.minutes ? fmtDuration(st.minutes) : ""].filter(Boolean).join(" · ");
-    return `<li><b class="stop-no">${orderNum}-${k + 1}</b><div><div class="stop-name">${escapeHtml(st.name)}${meta ? ` <span class="stop-meta">${meta}</span>` : ""}</div>${st.note ? `<div class="stop-note">${escapeHtml(st.note)}</div>` : ""}</div></li>`;
+    return `<li><b class="stop-no">${orderNum}-${k + 1}</b><div><div class="stop-name">${escapeHtml(st.name)}${meta ? ` <span class="stop-meta">${meta}</span>` : ""}</div>${st.note ? `<div class="stop-note">${escapeHtml(st.note)}</div>` : ""}${guideListHtml(st.guide, "stop-guide")}</div></li>`;
   });
   return `<div class="item-stop-detail"><div class="stop-title">🗺 세부 일정</div><ol>${rows.join("")}</ol></div>`;
+}
+// 꿀Tip: 장소의 역사·문화적 가치·현장에서 찾아볼 것. guide 텍스트의 줄마다 한 항목.
+function guideLines(text) {
+  return String(text || "").split("\n").map((l) => l.replace(/^[-•·]\s*/, "").trim()).filter(Boolean);
+}
+function guideListHtml(text, cls) {
+  const lines = guideLines(text);
+  if (!lines.length) return "";
+  return `<div class="${cls}"><span class="guide-tag">🍯 꿀Tip</span><ul>${lines.map((l) => `<li>${escapeHtml(l)}</li>`).join("")}</ul></div>`;
+}
+function hasAnyGuide(item) {
+  return guideLines(item.guide).length > 0 || itemStops(item).some((st) => guideLines(st.guide).length);
 }
 function onStopTap(item, k) {
   if (!mapsReady()) return;
@@ -1534,7 +1546,7 @@ function renderItemCard(item, orderNum, conflictMin) {
   const metaParts = [timeRangeText(item), fmtDuration(item.duration_minutes), isGuidedTour(item) ? "가이드 투어" : cat.label].filter(Boolean);
   const skipped = item.status === "skipped";
   const memoHtml = item.notes && item.notes.trim() ? `<div class="item-memo">📝 ${escapeHtml(item.notes.trim())}</div>` : "";
-  const detailsHtml = stopsDetailHtml(item, orderNum) + bookingInfoHtml(item) + ticketsHtml(item) + memoHtml;
+  const detailsHtml = guideListHtml(item.guide, "item-guide") + stopsDetailHtml(item, orderNum) + bookingInfoHtml(item) + ticketsHtml(item) + memoHtml;
   if (detailsHtml) card.classList.add("has-details");
   if (A.expandedItems.has(item.id)) card.classList.add("expanded");
   card.innerHTML = `
@@ -1550,7 +1562,7 @@ function renderItemCard(item, orderNum, conflictMin) {
         ${hoursBadgeHtml(item)}
         ${conflictMin ? `<span class="badge badge-conflict">⏱ 앞 일정과 ${conflictMin}분 겹침</span>` : ""}
       </div>
-      <div class="meta">${metaParts.join(" · ") || "시간 미정"}${detailsHtml ? '<span class="more-caret" aria-hidden="true"></span>' : ""}</div>
+      <div class="meta">${metaParts.join(" · ") || "시간 미정"}${hasAnyGuide(item) ? ' · <span class="guide-hint">🍯 꿀Tip</span>' : ""}${detailsHtml ? '<span class="more-caret" aria-hidden="true"></span>' : ""}</div>
       ${arrivalLineHtml(item)}
       ${stopsLineHtml(item, orderNum)}
       ${detailsHtml ? `<div class="item-details">${detailsHtml}</div>` : ""}
