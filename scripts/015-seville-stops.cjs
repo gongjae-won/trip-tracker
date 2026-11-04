@@ -4,7 +4,7 @@ const fs = require("fs"), path = require("path");
 fs.readFileSync(path.join(__dirname, "../server/.env"), "utf8").split("\n").forEach((l) => {
   const m = l.match(/^([A-Z_]+)=(.*)$/); if (m) process.env[m[1]] = m[2].replace(/^"|"$/g, "");
 });
-const { Client } = require(path.join(__dirname, "../server/node_modules/pg"));
+const { Client } = require("pg");
 const TOUR_ID = "cb5fe965-bc08-4ac8-b073-0db5a0a167cc";
 const stops = [
   { name: "세비야 대학교 (옛 왕립 담배공장)", address: "C. San Fernando, 4, 41004 Sevilla", lat: 37.3812271, lng: -5.9906226 },
